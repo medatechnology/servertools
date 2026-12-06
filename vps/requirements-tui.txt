@@ -1,0 +1,2 @@
+# Optional Textual UI. The CLI core remains stdlib-only.
+textual==8.2.8

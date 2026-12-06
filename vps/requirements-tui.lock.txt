@@ -1,0 +1,11 @@
+# Tested with Python 3.12 on Windows and Textual 8.2.8.
+# Install this exact set if you want the verified transitive versions.
+textual==8.2.8
+rich==15.0.0
+markdown-it-py==4.3.0
+mdit-py-plugins==0.7.0
+mdurl==0.1.2
+linkify-it-py==2.2.0
+platformdirs==4.14.9
+pygments==2.21.0
+typing-extensions==4.16.0

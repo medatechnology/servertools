@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local secrets / credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Runtime artifacts
+*.log
+logs/
+bundles/
+bundle-*.tar.gz
+*.bak
+*.bak.*
+.inventory/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

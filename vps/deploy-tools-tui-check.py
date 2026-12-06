@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Headless tests for deploy-tools-tui.py.
+
+Run:
+    python3 -m pip install -r requirements-tui.txt
+    python3 deploy-tools-tui-check.py
+
+No Docker daemon is required: a fake loader supplies inventory and a fake
+runner records the exact CLI argv. The actual CLI runner is exercised only with
+`search`, which needs no daemon.
+"""
+import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIB = os.path.join(HERE, ".tui-libs")
+if os.path.isdir(LIB):
+    sys.path.insert(0, LIB)
+
+TUI_PATH = os.path.join(HERE, "deploy-tools-tui.py")
+fails = []
+TMPROOT = os.path.join(HERE, ".tui-test-tmp")
+
+
+def mkdtemp() -> str:
+    os.makedirs(TMPROOT, exist_ok=True)
+    path = os.path.join(TMPROOT, "t-" + uuid.uuid4().hex[:10])
+    os.makedirs(path)
+    return path
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print(f"  ok   {name}")
+    else:
+        print(f"  FAIL {name} {detail}")
+        fails.append(name)
+
+
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+try:
+    spec = importlib.util.spec_from_file_location("deploy_tools_tui", TUI_PATH)
+    tui = importlib.util.module_from_spec(spec)
+    sys.modules["deploy_tools_tui"] = tui
+    spec.loader.exec_module(tui)
+except Exception as exc:  # noqa: BLE001
+    print(f"cannot load {TUI_PATH}: {exc}")
+    print("install first: python3 -m pip install -r requirements-tui.txt")
+    raise SystemExit(1)
+
+core = tui.core
+
+
+def snap() -> "tui.Snapshot":
+    ci = core.ContainerInfo(
+        name="shop_fe_prod", service="fe", image="nginx:1.27",
+        state="running", status_text="running",
+        ports=["0.0.0.0:8080->80/tcp"], networks=["caddy_net"],
+        domains=["shop.example.com"], health="healthy",
+        named_volumes=[("shop_pg", "/var/lib/postgresql/data")],
+    )
+    app = core.AppInfo(
+        name="shop", service_root="/opt/docker/shop",
+        compose_file="/opt/docker/shop/compose.yml", project_name="shop",
+        containers=[ci], domains=["shop.example.com"], state="RUNNING",
+        networks=["caddy_net", "backend"],
+    )
+    app.compose_networks = {
+        "caddy_net": {"key": "caddy_net", "name": "caddy_net",
+                      "external": True, "services": ["fe"]},
+        "backend": {"key": "backend", "name": "backend",
+                    "external": False, "services": ["fe"]},
+    }
+    app.git = {"remote": "https://example.com/org/shop.git",
+               "branch": "main", "commit": "1a2b3c4d", "dirty": 2,
+               "root": "/opt/docker/shop"}
+
+    api = core.AppInfo(name="api", service_root="/opt/docker/api",
+                       compose_file="/opt/docker/api/compose.yml",
+                       containers=[], state="DISABLED")
+    blog = core.AppInfo(name="blog", service_root="/opt/deploy/blog",
+                        compose_file="/opt/deploy/blog/docker-compose.yml",
+                        containers=[], state="STOPPED")
+
+    issues = [
+        core.Issue("err", "EXT_NET_MISSING", "shop",
+                   "external network 'caddy_net' does not exist",
+                   "create: docker network create caddy_net",
+                   "available: bridge, proxy"),
+        core.Issue("warn", "CADDY_NOT_FOUND", "-",
+                   "no Caddyfile found", "pass --caddy-root",
+                   "searched: /opt/dockdata/caddy; /etc/caddy"),
+        core.Issue("warn", "NAMED_VOLUME", "shop",
+                   "shop_fe_prod stores data in volume 'shop_pg'",
+                   "deploy-tools.py migrate-vol shop/shop_fe_prod",
+                   "also used by: shop/shop_fe_prod"),
+    ]
+    ctx = {
+        "docker_health": {"ok": True, "server": "24.0.7",
+                          "compose": "2.24.5"},
+        "docker_nets": ["bridge", "proxy", "backend"],
+        "caddy_nets": ["proxy"],
+        "caddyfile": "/opt/dockdata/caddy/Caddyfile",
+        "caddy_searched": ["/opt/dockdata/caddy", "/etc/caddy"],
+        "caddy_container": "caddy",
+        "network_infos": [core.NetworkInfo("bridge", "bridge", "local"),
+                          core.NetworkInfo("proxy", "bridge", "local"),
+                          core.NetworkInfo("backend", "bridge", "local")],
+        "services_roots": ["/opt/docker", "/opt/deploy"],
+    }
+    volumes = [{
+        "app": "shop", "container": "shop_fe_prod", "volume": "shop_pg",
+        "target": "/var/lib/postgresql/data",
+        "suggested": "/opt/dockdata/shop/shop_fe_prod", "size": 1234567,
+        "engine": "postgres", "used_by": ["shop/shop_fe_prod"],
+        "blockers": [], "ready": True,
+    }]
+    return tui.Snapshot(apps=[app, api, blog], ctx=ctx, issues=issues,
+                        volumes=volumes, loaded_at=time.time())
+
+
+class FakeRunner:
+    is_running = False
+
+    def __init__(self):
+        self.calls = []
+
+    def run(self, argv, on_line=None):
+        self.calls.append(list(argv))
+        if on_line:
+            on_line("fake command output")
+        return tui.CliResult(argv=list(argv), rc=0)
+
+    def cancel(self):
+        pass
+
+
+async def wait_for(pilot, predicate, timeout=4.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        await pilot.pause(0.05)
+    return predicate()
+
+
+def _has(screen, selector):
+    try:
+        screen.query_one(selector)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def click(pilot, app, selector):
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        if _has(app.screen, selector):
+            await pilot.click(selector)
+            return
+        await pilot.pause(0.05)
+    await pilot.click(selector)
+
+
+async def press(pilot, app, key):
+    await pilot.pause(0.1)
+    await pilot.press(key)
+
+
+def bundle_file(tmp: str, app_name: str = "shop") -> str:
+    stage = os.path.join(tmp, "stage")
+    os.makedirs(os.path.join(stage, "service"))
+    os.makedirs(os.path.join(stage, "caddy"))
+    with open(os.path.join(stage, "service", "compose.yml"), "w") as f:
+        f.write("services:\n  fe:\n    image: nginx:1.27\n")
+    with open(os.path.join(stage, "caddy", app_name + ".caddy"), "w") as f:
+        f.write("shop.example.com {\n  reverse_proxy shop_fe_prod:80\n}\n")
+    manifest = {
+        "format": core.BUNDLE_FORMAT, "version": core.BUNDLE_VERSION,
+        "app": app_name, "service_root": "/old/" + app_name,
+        "compose_file": "compose.yml", "domains": ["shop.example.com"],
+        "verify": "none", "env_included": True, "containers": [],
+        "caddy": [{"orig": "/old/caddy/shop.caddy",
+                   "bundle": "caddy/shop.caddy", "inline": False}],
+    }
+    with open(os.path.join(stage, core.BUNDLE_MANIFEST), "w") as f:
+        f.write(json.dumps(manifest))
+    path = os.path.join(tmp, "bundle.tar.gz")
+    with tarfile.open(path, "w:gz") as t:
+        t.add(stage, arcname=".")
+    return path
+
+
+def test_pure():
+    print("pure: commands are preview-first")
+    argv = tui.build_add_network_cmd("shop", "reuse", "proxy", False)
+    check("add preview has --dry-run", "--dry-run" in argv and "--yes" not in argv, argv)
+    argv = tui.build_add_network_cmd("shop", "create", "", True)
+    check("add apply has --yes", "--yes" in argv and "--dry-run" not in argv, argv)
+    try:
+        tui.build_add_network_cmd("shop", "reuse", "", True)
+        check("reuse without network refused", False)
+    except ValueError:
+        check("reuse without network refused", True)
+
+    argv = tui.build_migrate_cmd("shop", "db", "pg", "/data/x", "hash", True)
+    check("migrate argv", argv[:4] == ["migrate-vol", "shop/db", "--vol", "pg"]
+          and "--data-target" in argv and "--yes" in argv and "--dry-run" not in argv, argv)
+    argv = tui.build_export_cmd("shop", "/out", "hash", True, True, True, False)
+    check("export argv flags", "--stop" in argv and "--no-env" in argv
+          and "--with-git" in argv and "--dry-run" in argv and "--yes" not in argv, argv)
+    argv = tui.build_import_cmd("/b.tar.gz", "shop2", True, True)
+    check("import argv", argv[1] == "/b.tar.gz" and "--rename" in argv
+          and "--start" in argv and "--yes" in argv, argv)
+    argv = tui.build_fix_cmd("shop", False)
+    check("fix preview", argv[:2] == ["fix", "--fix-all"] and "--dry-run" in argv, argv)
+    argv = tui.build_palette_cmd("doctor", "--app shop --yes", True, apply=False)
+    check("palette strips user --yes", "--yes" not in argv and "--dry-run" in argv, argv)
+    argv = tui.build_palette_cmd("doctor", "--app shop --yes", False, apply=True)
+    check("palette apply adds --yes", "--yes" in argv and "--dry-run" not in argv, argv)
+
+    print("pure: safe text / errors")
+    check("ansi stripped", tui.safe_text("\x1b[31mred\x1b[0m") == "red")
+    check("control stripped", "\x07" not in tui.safe_text("a\x07b"))
+    card = tui.exception_card(core.ToolError(
+        "boom", fields=[("app", "shop")], cause="why", fixes=["do it"]))
+    check("exception card title", "boom" in card and "app" in card and "do it" in card, card)
+    check("duration text", tui.duration_text(72.4) == "1m12s", tui.duration_text(72.4))
+    check("confirm default focuses cancel",
+          tui.ConfirmScreen("t", "b", default=False).FOCUS_ID == "#cancel")
+    check("confirm apply default focuses ok",
+          tui.ConfirmScreen("t", "b", default=True).FOCUS_ID == "#ok")
+    check("confirm typed-name focuses input",
+          tui.ConfirmScreen("t", "b", require_text="shop").FOCUS_ID
+          == "#confirm-text")
+
+
+async def test_app():
+    print("app: boot / table / detail / filter")
+    runner = FakeRunner()
+    app = tui.InventoryApp(loader=lambda c, e, g: snap(), runner=runner,
+                           config=core.CONFIG_DEFAULTS,
+                           config_path=os.path.join(TMPROOT, "config.json"),
+                           no_audit=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        check("snapshot loaded", await wait_for(pilot, lambda: app.snapshot is not None))
+        table = app.query_one("#apps", tui.DataTable)
+        check("three rows", table.row_count == 3, table.row_count)
+        check("detail selected", app.selected_name in {"shop", "api", "blog"},
+              app.selected_name)
+        app.selected_name = "shop"
+        app._update_detail()
+        check("containers tab row", app.query_one("#containers", tui.DataTable).row_count == 1)
+        check("volumes tab row", app.query_one("#volumes", tui.DataTable).row_count == 1)
+        check("domains tab row", app.query_one("#domains", tui.DataTable).row_count >= 1)
+
+        filt = app.query_one("#filter", tui.Input)
+        filt.value = "blog"
+        await pilot.pause(0.1)
+        check("filter narrows", table.row_count == 1, table.row_count)
+        filt.value = ""
+        await pilot.pause(0.1)
+        check("filter clears", table.row_count == 3, table.row_count)
+
+        app.action_toggle_problems()
+        await pilot.pause(0.1)
+        check("problems filter", table.row_count >= 1, table.row_count)
+        app.action_toggle_problems()
+        await pilot.pause(0.1)
+
+        runner.calls.clear()
+        app.selected_name = "shop"
+        app.action_doctor()
+        check("doctor called", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("doctor argv", runner.calls[-1][0] == "doctor"
+              and "--app" in runner.calls[-1], runner.calls[-1])
+
+        print("app: add-network modal (dry-run then apply)")
+        runner.calls.clear()
+        app.action_add_network()
+        check("add modal opens", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.AddNetworkScreen)))
+        await click(pilot, app, "#dry")
+        check("add preview run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("add preview args", "--dry-run" in runner.calls[-1]
+              and "--yes" not in runner.calls[-1], runner.calls[-1])
+
+        runner.calls.clear()
+        app.action_add_network()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.AddNetworkScreen))
+        await click(pilot, app, "#apply")
+        check("add apply run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("add apply args", "--yes" in runner.calls[-1]
+              and "--dry-run" not in runner.calls[-1], runner.calls[-1])
+
+        print("app: migrate modal (confirm on apply)")
+        runner.calls.clear()
+        app.action_migrate()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.MigrateScreen))
+        await click(pilot, app, "#dry")
+        check("migrate preview run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("migrate preview args", "--dry-run" in runner.calls[-1], runner.calls[-1])
+
+        runner.calls.clear()
+        app.action_migrate()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.MigrateScreen))
+        await click(pilot, app, "#apply")
+        check("migrate confirm opens", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.ConfirmScreen)))
+        await click(pilot, app, "#ok")
+        check("migrate apply run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("migrate apply yes", "--yes" in runner.calls[-1], runner.calls[-1])
+
+        print("app: export / fix / palette / help / settings")
+        runner.calls.clear()
+        app.action_export()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.ExportScreen))
+        await click(pilot, app, "#dry")
+        check("export preview run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("export preview args", "export" in runner.calls[-1]
+              and "--dry-run" in runner.calls[-1], runner.calls[-1])
+
+        old_fix = core.collect_fixables
+        core.collect_fixables = lambda apps: [{"kind": "network", "app": "shop"}]
+        try:
+            runner.calls.clear()
+            app.action_fix()
+            check("fix modal opens", await wait_for(
+                pilot, lambda: isinstance(app.screen, tui.FixScreen)))
+            await click(pilot, app, "#dry")
+            check("fix preview run", await wait_for(pilot, lambda: bool(runner.calls)))
+            check("fix preview args", runner.calls[-1][:2] == ["fix", "--fix-all"],
+                  runner.calls[-1])
+        finally:
+            core.collect_fixables = old_fix
+
+        runner.calls.clear()
+        app.action_palette()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.CommandPaletteScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#args"))
+        app.screen.query_one("#args", tui.Input).value = "--app shop"
+        await click(pilot, app, "#run")
+        check("palette run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("palette command", runner.calls[-1][0] == "doctor"
+              and "--dry-run" in runner.calls[-1], runner.calls[-1])
+
+        app.action_help()
+        check("help opens", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.HelpScreen)))
+        await press(pilot, app, "escape")
+        await pilot.pause(0.1)
+
+        app.action_settings()
+        check("settings opens", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.SettingsScreen)))
+        await wait_for(pilot, lambda: _has(app.screen, "#data-root"))
+        app.screen.query_one("#data-root", tui.Input).value = os.path.join(
+            TMPROOT, "data-root")
+        await wait_for(pilot, lambda: _has(app.screen, "#save"))
+        app.screen.query_one("#save", tui.Button).press()
+        check("settings closes after save", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.SettingsScreen)))
+        check("settings wrote config", os.path.isfile(
+            os.path.join(TMPROOT, "config.json")))
+
+        svg = app.export_screenshot()
+        check("headless screenshot", svg.lstrip().startswith("<svg"), svg[:40])
+
+
+async def test_import_flows(tmpdir):
+    print("app: import apply requires the typed app name")
+    runner = FakeRunner()
+    app = tui.InventoryApp(loader=lambda c, e, g: snap(), runner=runner,
+                           config=core.CONFIG_DEFAULTS,
+                           config_path=os.path.join(TMPROOT, "config.json"),
+                           no_audit=True)
+    bundle = bundle_file(tmpdir)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
+        app.selected_name = "shop"
+        app.action_import_()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.ImportScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#bundle"))
+        app.screen.query_one("#bundle", tui.Input).value = bundle
+        await click(pilot, app, "#dry")
+        check("import preview run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("import preview args", "--dry-run" in runner.calls[-1]
+              and "--yes" not in runner.calls[-1], runner.calls[-1])
+
+        runner.calls.clear()
+        app.action_import_()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.ImportScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#bundle"))
+        app.screen.query_one("#bundle", tui.Input).value = bundle
+        await click(pilot, app, "#apply")
+        check("import confirm opens", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.ConfirmScreen)))
+        await wait_for(pilot, lambda: _has(app.screen, "#confirm-text"))
+        await click(pilot, app, "#ok")
+        await pilot.pause(0.2)
+        check("import refuses without the typed name", not runner.calls,
+              runner.calls)
+        app.screen.query_one("#confirm-text", tui.Input).value = "shop"
+        await click(pilot, app, "#ok")
+        check("import apply run", await wait_for(pilot, lambda: bool(runner.calls)))
+        check("import apply yes", "--yes" in runner.calls[-1], runner.calls[-1])
+
+
+async def test_error_and_stale():
+    print("app: error card and stale-on-failure")
+    runner = FakeRunner()
+    calls = {"n": 0}
+
+    def loader(c, e, g):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return snap()
+        raise core.ToolError("cannot reach the Docker daemon",
+                             fields=[("tried", "docker info")],
+                             cause="daemon down", fixes=["start docker"])
+
+    app = tui.InventoryApp(loader=loader, runner=runner,
+                           config=core.CONFIG_DEFAULTS,
+                           config_path=os.path.join(TMPROOT, "config.json"),
+                           no_audit=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
+        app.action_refresh()
+        check("stale flag", await wait_for(pilot, lambda: app.stale))
+        check("stale keeps rows",
+              app.query_one("#apps", tui.DataTable).row_count == 3,
+              app.query_one("#apps", tui.DataTable).row_count)
+        check("stale banner", app.query_one("#banner", tui.Static).display)
+        check("stale log", any("cannot reach" in line for line in app.log_history),
+              app.log_history[-3:])
+
+    def bad_loader(c, e, g):
+        raise core.ToolError("cannot reach the Docker daemon",
+                             cause="daemon down", fixes=["start docker"])
+
+    app2 = tui.InventoryApp(loader=bad_loader, runner=runner,
+                            config=core.CONFIG_DEFAULTS,
+                            config_path=os.path.join(TMPROOT, "config.json"),
+                            no_audit=True)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        check("error state", await wait_for(pilot, lambda: bool(app2.error_text)))
+        check("error state empty table",
+              app2.query_one("#apps", tui.DataTable).row_count == 0)
+        check("error state banner", app2.query_one("#banner", tui.Static).display)
+
+    print("app: tiny terminal shows a warning, not a crash")
+    app3 = tui.InventoryApp(loader=lambda c, e, g: snap(), runner=runner,
+                            config=core.CONFIG_DEFAULTS,
+                            config_path=os.path.join(TMPROOT, "config.json"),
+                            no_audit=True)
+    async with app3.run_test(size=(60, 20)) as pilot:
+        await wait_for(pilot, lambda: app3.snapshot is not None)
+        check("small terminal flagged", app3.small_terminal)
+        check("small terminal banner", app3.query_one("#banner", tui.Static).display)
+
+
+def test_cli_runner():
+    print("runner: real subprocess streaming (search only)")
+    runner = tui.CliRunner(global_args=["--no-config", "--no-audit"],
+                           timeout=60)
+    lines = []
+    result = runner.run(["search", HERE], lines.append)
+    check("real runner rc", result.rc == 0, result.rc)
+    check("real runner streamed", any("Searching:" in line for line in lines),
+          lines[:5])
+
+    print("entry: missing Textual gives a card, not a traceback")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "-S", TUI_PATH, "--version"],
+        capture_output=True, text=True, errors="replace", env=env, timeout=30)
+    check("missing textual exit 2", proc.returncode == 2, proc.returncode)
+    check("missing textual card",
+          "Textual UI framework is not available" in (proc.stdout + proc.stderr),
+          (proc.stdout + proc.stderr)[:200])
+
+
+def main():
+    if os.path.isdir(TMPROOT):
+        shutil.rmtree(TMPROOT, ignore_errors=True)
+    os.makedirs(TMPROOT)
+    try:
+        test_pure()
+        asyncio.run(test_app())
+        tmp = mkdtemp()
+        try:
+            asyncio.run(test_import_flows(tmp))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        asyncio.run(test_error_and_stale())
+        test_cli_runner()
+    finally:
+        shutil.rmtree(TMPROOT, ignore_errors=True)
+    print()
+    if fails:
+        print(f"FAILED: {len(fails)} -> {', '.join(fails)}")
+        return 1
+    print("all TUI checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
