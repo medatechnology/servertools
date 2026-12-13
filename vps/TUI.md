@@ -62,6 +62,21 @@ The footer uses plain labels (Health check, Git check, Network, Volume→folder,
 Backup, Restore, Repair) so the actions are guessable before reading the help.
 Keys that type a letter do not fire while a filter/input/select is focused.
 
+## Closing dialogs (no keyboard traps)
+
+- The help page closes with `Esc`, `q`, `h`, `Enter` (on the focused Close
+  button), the **Close** button, or by clicking the dimmed area outside the
+  dialog. Its Close button is pinned below the scrolling text, so it is always
+  visible even on short terminals.
+- Every other dialog closes with `Esc` (or its Cancel/Close button/background
+  click); the app restores focus to the app table after a dialog closes, so key
+  bindings keep working.
+- If a widget ever swallows `Esc`, the app has a last-resort handler that closes
+  the active dialog instead of leaving the UI stuck. A dialog with no close
+  handling at all is covered by the same fallback (and by a test).
+- If keys ever feel unresponsive, click the dimmed background once; focus is
+  re-pointed at the app table.
+
 ## Confirmation model
 
 - Every mutating action opens as **Dry run** (the focused default).

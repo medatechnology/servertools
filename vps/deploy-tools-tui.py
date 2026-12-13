@@ -392,6 +392,8 @@ ModalScreen {
     background: $surface;
     padding: 1 2;
 }
+#dialog.with-scroll { height: 90%; }
+#dialog .scroll-body { height: 1fr; border: none; }
 #dialog .title { text-style: bold; color: $text; }
 #dialog .muted { color: $text-muted; }
 #dialog .danger { color: $error; }
@@ -405,7 +407,12 @@ ModalScreen {
 
 
 class FocusModal(ModalScreen):
-    """Defer focus until the modal's children are actually mounted."""
+    """Modal base: deferred focus, click-outside close, and no key traps.
+
+    Subclasses define their own escape binding. The App also has a last-resort
+    escape handler and restores focus after every modal closes, so a dialog can
+    never leave the UI without keyboard focus.
+    """
 
     FOCUS_ID = ""
 
@@ -414,8 +421,22 @@ class FocusModal(ModalScreen):
             self.call_after_refresh(self._focus_default)
 
     def _focus_default(self) -> None:
+        # The screen may already be dismissed (fast Esc / fast click).
+        if not getattr(self, "is_mounted", False):
+            return
         try:
-            self.query_one(self.FOCUS_ID).focus()
+            widget = self.query_one(self.FOCUS_ID) if self.FOCUS_ID else None
+            if widget is not None and widget.is_mounted:
+                widget.focus()
+        except Exception:  # noqa: BLE001 - focus is a convenience, never fatal
+            pass
+
+    def on_click(self, event: Any) -> None:
+        """Clicking the dimmed area outside the dialog closes it (cancel)."""
+        try:
+            if getattr(event, "widget", None) is self:
+                event.stop()
+                self.dismiss(None)
         except Exception:  # noqa: BLE001
             pass
 
@@ -932,7 +953,15 @@ class SettingsScreen(FocusModal):
 
 class HelpScreen(FocusModal):
     FOCUS_ID = "#close"
-    BINDINGS = [Binding("escape", "close", "Close")]
+    # Multiple ways out: some terminals send Escape oddly, and a user can
+    # never be trapped in the help page.
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close", show=False),
+        Binding("h", "close", "Close", show=False),
+        Binding("question_mark", "close", "Close", show=False),
+        Binding("enter", "close", "Close", show=False),
+    ]
 
     HELP = """\
 WHAT THIS SCREEN IS
@@ -978,21 +1007,35 @@ FILES
   config : ~/.config/deploy-tools/config.json  (or --config)
   audit  : ~/.local/state/deploy-tools/audit.jsonl
   cache  : ~/.cache/deploy-tools/compose/  (safe to delete; speeds up refresh)
+
+CLOSING THIS PAGE
+  Esc, q or h closes it. You can also click "Close" or click the dimmed area
+  outside this box. If keys ever stop responding, click the dark background
+  once and they come back.
 """
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="dialog"):
+        with Vertical(id="dialog", classes="with-scroll"):
             yield Static(Text("deploy-tools — help"), classes="title",
                          markup=False)
-            yield Static(Text(self.HELP), classes="body", markup=False)
+            with VerticalScroll(classes="scroll-body"):
+                yield Static(Text(self.HELP), classes="body", markup=False)
             with Horizontal(classes="buttons"):
-                yield Button("Close", id="close", variant="primary")
+                yield Button("Close", id="close", variant="primary",
+                             tooltip="Close help (Esc)")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(None)
+        if event.button.id == "close":
+            self.action_close()
 
     def action_close(self) -> None:
-        self.dismiss(None)
+        # Safe when called twice (e.g. Enter on the Close button plus the
+        # screen's own Enter binding) and safe when already dismissed.
+        try:
+            if self.is_mounted:
+                self.dismiss(None)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class CommandPaletteScreen(FocusModal):
@@ -1232,6 +1275,38 @@ class InventoryApp(App[None]):
             for problem in self.config_problems:
                 self._log("⚠ config: " + problem)
         self.refresh_data()
+
+    def on_key(self, event: Any) -> None:
+        """Last-resort Escape for modals (never leave the UI feeling frozen).
+
+        Normally the modal's own binding handles Escape. If a focused widget
+        swallowed it, or a terminal delivered it in an odd way, this closes the
+        current modal instead of leaving the user stuck behind it.
+        """
+        try:
+            if getattr(event, "key", "") != "escape":
+                return
+            screen = self.screen
+            if isinstance(screen, ModalScreen):
+                event.stop()
+                event.prevent_default()
+                screen.dismiss(None)
+        except Exception:  # noqa: BLE001 - never let a key handler crash the UI
+            pass
+
+    def on_screen_resume(self, event: Any) -> None:
+        """After a modal closes, put focus back on the app table.
+
+        A focus target that no longer exists (or the filter input, where letters
+        are typed instead of triggering shortcuts) is exactly what makes every
+        key press look ignored. The app table always understands the shortcuts.
+        """
+        try:
+            if len(self.screen_stack) != 1:
+                return
+            self.query_one("#apps", DataTable).focus()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _setup_tables(self) -> None:
         apps = self.query_one("#apps", DataTable)

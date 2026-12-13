@@ -662,6 +662,12 @@ Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
   volume size); tiny terminals show a resize warning; Textual missing/old
   exits 2 with an install card; child timeout/cancel is reported and the UI
   recovers.
+- **No modal dead ends:** dialogs close with `Esc` (help also `q`/`h`/`Enter`),
+  their buttons, or a click on the dimmed background. A last-resort app-level
+  `Esc` handler closes a modal whose focused widget swallowed the key, and
+  focus is restored to the app table after every dialog so key bindings keep
+  working. The help Close button sits outside the scrolling text (always
+  visible), and the modal safety paths are covered by the headless tests.
 - **Settings:** Caddy root, extra service roots, data root, command timeout,
   log lines, log pane height, extra bundle folders, compose cache on/off,
   theme, dry-run default, audit toggle. No secrets.

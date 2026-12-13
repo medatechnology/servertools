@@ -421,6 +421,115 @@ async def test_import_flows(tmpdir):
         check("import apply yes", "--yes" in runner.calls[-1], runner.calls[-1])
 
 
+async def test_modal_safety():
+    print("app: Esc/clicks always leave the UI responsive")
+    runner = FakeRunner()
+    state = {"n": 0}
+
+    def loader(c, e, g):
+        state["n"] += 1
+        return snap()
+
+    app = tui.InventoryApp(loader=loader, runner=runner,
+                           config=dict(core.CONFIG_DEFAULTS),
+                           config_path=os.path.join(TMPROOT, "config.json"),
+                           no_audit=True)
+
+    def focus_is_live():
+        f = app.focused
+        return bool(f is not None and f.is_mounted and f.screen is app.screen)
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
+        app.selected_name = "shop"
+        app.query_one("#apps", tui.DataTable).focus()
+        await pilot.pause(0.1)
+
+        # help via the keyboard; Esc must close it and leave keys working
+        await press(pilot, app, "h")
+        check("help opens with h", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.HelpScreen)))
+        await wait_for(pilot, lambda: app.focused is not None)
+        await pilot.press("escape")
+        check("help closes with Esc", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.HelpScreen)))
+        check("focus restored after help", focus_is_live(),
+              type(app.focused).__name__ if app.focused else None)
+        state["n"] = 0
+        await pilot.press("r")
+        check("app responsive after help", await wait_for(
+            pilot, lambda: state["n"] > 0))
+
+        # Close button
+        app.action_help()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.HelpScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#close"))
+        await click(pilot, app, "#close")
+        check("help closes with the Close button", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.HelpScreen)))
+
+        # clicking the dimmed area outside the dialog
+        app.action_help()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.HelpScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#close"))
+        await pilot.pause(0.2)
+        await pilot.click(offset=(115, 35))
+        check("help closes by clicking the dimmed area", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.HelpScreen)))
+        check("focus restored after background click", focus_is_live())
+
+        # a modal with no escape binding of its own: the App fallback closes it
+        app.push_screen(tui.FocusModal())
+        check("bare modal opens", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.FocusModal)))
+        await pilot.pause(0.2)
+        await pilot.press("escape")
+        check("bare modal closes via app fallback", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.FocusModal)))
+        check("focus restored after fallback", focus_is_live())
+
+        # every real modal: Escape dismisses it and focus comes back
+        modals = [
+            ("add-network", app.action_add_network, tui.AddNetworkScreen),
+            ("export", app.action_export, tui.ExportScreen),
+            ("import", app.action_import_, tui.ImportScreen),
+            ("palette", app.action_palette, tui.CommandPaletteScreen),
+            ("settings", app.action_settings, tui.SettingsScreen),
+        ]
+        for label, opener, screen_type in modals:
+            app.selected_name = "shop"
+            opener()
+            opened = await wait_for(
+                pilot, lambda: isinstance(app.screen, screen_type))
+            await pilot.pause(0.2)
+            await pilot.press("escape")
+            closed = await wait_for(
+                pilot, lambda: not isinstance(app.screen, screen_type))
+            check(f"{label}: opens", opened)
+            check(f"{label}: Esc closes", closed)
+            check(f"{label}: focus restored", focus_is_live(),
+                  type(app.focused).__name__ if app.focused else None)
+
+        # screens that need constructor data
+        app.push_screen(tui.ConfirmScreen("Quit?", "body", default=False))
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
+        await pilot.press("escape")
+        check("confirm: Esc cancels", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.ConfirmScreen)))
+        app.push_screen(tui.FixScreen("shop", [{"kind": "network",
+                                                "app": "shop", "title": "x"}]))
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.FixScreen))
+        await pilot.press("escape")
+        check("fix: Esc closes", await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.FixScreen)))
+        check("focus restored after direct screens", focus_is_live())
+
+        state["n"] = 0
+        await pilot.press("r")
+        check("app responsive at the end", await wait_for(
+            pilot, lambda: state["n"] > 0))
+
+
 async def test_error_and_stale():
     print("app: error card and stale-on-failure")
     runner = FakeRunner()
@@ -508,6 +617,7 @@ def main():
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         asyncio.run(test_error_and_stale())
+        asyncio.run(test_modal_safety())
         test_cli_runner()
     finally:
         shutil.rmtree(TMPROOT, ignore_errors=True)
