@@ -1406,6 +1406,38 @@ _COMPOSE_NORM_LOCK = threading.Lock()
 COMPOSE_CACHE_MAX_FILES = 400
 
 
+def compose_env_file_paths(text: str) -> List[str]:
+    """Files referenced by `env_file:` (scalar, list, or object list)."""
+    out: List[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*env_file\s*:\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        rest = m.group(1)
+        candidates: List[str] = []
+        if rest.startswith("["):
+            candidates = [p.strip() for p in rest.strip("[]").split(",")]
+        elif rest:
+            candidates = [rest]
+        else:
+            j = i + 1
+            while j < len(lines):
+                mm = re.match(r"^\s*-\s*(.+?)\s*$", lines[j])
+                if not mm:
+                    break
+                candidates.append(mm.group(1))
+                j += 1
+        for cand in candidates:
+            cand = cand.strip().strip('"').strip("'")
+            mp = re.search(r"path\s*:\s*([^,}\s]+)", cand)
+            if mp:
+                cand = mp.group(1).strip('"').strip("'")
+            if cand:
+                out.append(cand)
+    return out
+
+
 def _compose_cache_key(compose_file: str) -> Optional[str]:
     """Stable key for an unchanged compose input, or None when caching is unsafe."""
     if not COMPOSE_CACHE_ENABLED:
@@ -1418,22 +1450,23 @@ def _compose_cache_key(compose_file: str) -> Optional[str]:
         text = read_text_file(compose_file)
     except OSError:
         return None
-    # include/extends pull in other files we cannot fingerprint cheaply, and
-    # env_file adds inputs the mtime cannot see. Just do not cache those.
+    # include/extends pull in other files we cannot fingerprint cheaply.
     if re.search(r"^\s*-?\s*(include|extends)\s*:", text, re.M):
-        return None
-    if "env_file" in text:
         return None
     workdir = os.path.dirname(os.path.abspath(compose_file)) or "."
     parts = [f"compose-cache-v{COMPOSE_CACHE_VERSION}",
              os.path.abspath(compose_file), COMPOSE_VERSION,
              str(st.st_mtime_ns), str(st.st_size)]
-    env_path = os.path.join(workdir, ".env")
-    try:
-        est = os.stat(env_path)
-        parts += [str(est.st_mtime_ns), str(est.st_size)]
-    except OSError:
-        parts.append("-")
+    env_files = [os.path.join(workdir, ".env")]
+    for extra in compose_env_file_paths(text):
+        env_files.append(extra if os.path.isabs(extra)
+                         else os.path.join(workdir, os.path.expanduser(extra)))
+    for env_path in env_files:
+        try:
+            est = os.stat(env_path)
+            parts += [str(est.st_mtime_ns), str(est.st_size)]
+        except OSError:
+            parts.append("-")
     # Interpolation also reads the caller's environment; include only the
     # variables this file actually references (bounded, so unrelated env
     # changes do not bust the cache).

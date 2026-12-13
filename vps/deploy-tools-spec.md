@@ -692,16 +692,20 @@ The read-only inventory is unchanged in output but much cheaper:
 
 - successful `docker compose config` results are cached (memory +
   `~/.cache/deploy-tools/compose/`, keyed on the compose file, next to it
-  `.env`, and the compose plugin version; skipped for `include:`/`extends:`/
-  `env_file` inputs) and the per-app calls run in parallel (8 workers).
-  `--no-cache` / `compose_cache: false` disables it.
+  `.env`, every referenced `env_file`, the `${VAR}` environment and the compose
+  plugin version; only `include:`/`extends:` inputs disable the cache) and the
+  per-app calls run in parallel (8 workers). `--no-cache` /
+  `compose_cache: false` disables it.
 - Volume sizes come from one `docker system df -v`; the exact
   `docker volume inspect` + `du` (and any helper-image pull) is used only where
-  a number is required (migrate free-space, export payload).
+  a number is required (migrate free-space, export payload). The TUI fills
+  volume sizes in a background worker after the inventory is displayed.
 - Compose discovery skips hidden and dependency folders (`node_modules`,
   venv/site-packages, `__pycache__`).
 - The TUI shows the refresh duration and reuses the same caches across
-  refreshes; the fix loop benefits from them too.
+  refreshes; the fix loop benefits from them too. Bundle-picker scans run in a
+  worker (the dialog opens immediately), only the visible detail tab is
+  re-rendered on selection changes, and filter input is debounced.
 
 Audit: `~/.local/state/deploy-tools/audit.jsonl` (or `$XDG_STATE_HOME`,
 `INVENTORY_AUDIT_LOG`), 0600, one redacted JSON line per action

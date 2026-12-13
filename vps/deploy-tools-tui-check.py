@@ -530,6 +530,142 @@ async def test_modal_safety():
             pilot, lambda: state["n"] > 0))
 
 
+def test_speed_paths():
+    print("app: slow scans and volume sizes never block the UI")
+    runner = FakeRunner()
+
+    async def run_case():
+        app = tui.InventoryApp(
+            loader=lambda c, e, g: snap(), runner=runner,
+            config=dict(core.CONFIG_DEFAULTS),
+            config_path=os.path.join(TMPROOT, "config.json"),
+            no_audit=True)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await wait_for(pilot, lambda: app.snapshot is not None)
+            old_discover = core.discover_bundles
+            core.discover_bundles = lambda *a, **k: (
+                time.sleep(1.5), [])[1]
+            try:
+                started = time.time()
+                app.action_import_()
+                opened = await wait_for(
+                    pilot, lambda: isinstance(app.screen, tui.ImportScreen))
+                took = time.time() - started
+                check("import dialog opens before the scan finishes",
+                      opened and took < 0.8, f"{took:.2f}s")
+                await pilot.press("escape")
+                check("import dialog closes while the scan runs",
+                      await wait_for(pilot, lambda: not isinstance(
+                          app.screen, tui.ImportScreen)))
+            finally:
+                core.discover_bundles = old_discover
+            # let the discovery worker finish before the app closes
+            await pilot.pause(1.7)
+
+    asyncio.run(run_case())
+
+    # volume rows never compute sizes during the refresh
+    vol_ci = core.ContainerInfo(name="c1", service="s", image="i",
+                                state="running", status_text="",
+                                named_volumes=[("v1", "/data")])
+    vol_app = core.AppInfo(name="shop", containers=[vol_ci])
+    old_row_size = core.volume_size
+
+    def boom(*a, **k):
+        raise AssertionError("_volume_rows must not compute sizes")
+
+    core.volume_size = boom
+    try:
+        rows = tui._volume_rows([vol_app])
+        check("volume rows do not compute sizes on the refresh path",
+              rows and rows[0]["size"] == -1, rows[:1])
+    finally:
+        core.volume_size = old_row_size
+
+    # volume sizes are filled in a worker, never on the refresh path
+    calls = {"n": 0}
+    old_size = core.volume_size
+
+    def fake_size(vol, *a, **k):
+        calls["n"] += 1
+        return 424242
+
+    def slow_snap():
+        s = snap()
+        s.volumes = [{
+            "app": "shop", "container": "shop_fe_prod", "volume": "shop_pg",
+            "target": "/data", "suggested": "/opt/dockdata/shop/shop_fe_prod",
+            "size": -1, "engine": "", "used_by": ["shop/shop_fe_prod"],
+            "blockers": [], "ready": True,
+        }]
+        return s
+
+    async def size_case():
+        app = tui.InventoryApp(
+            loader=lambda c, e, g: slow_snap(), runner=runner,
+            config=dict(core.CONFIG_DEFAULTS),
+            config_path=os.path.join(TMPROOT, "config.json"),
+            no_audit=True)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await wait_for(pilot, lambda: app.snapshot is not None)
+            filled = await wait_for(
+                pilot, lambda: app.snapshot.volumes[0]["size"] == 424242)
+            check("volume size filled in the background", filled,
+                  app.snapshot.volumes[0])
+
+    core.volume_size = fake_size
+    try:
+        asyncio.run(size_case())
+    finally:
+        core.volume_size = old_size
+
+
+async def test_import_preview_keeps_keys():
+    print("app: import preview finishes and keys keep working")
+    state = {"n": 0}
+
+    def loader(c, e, g):
+        state["n"] += 1
+        return snap()
+
+    bundle = bundle_file(TMPROOT)
+    app = tui.InventoryApp(loader=loader,
+                           config=dict(core.CONFIG_DEFAULTS),
+                           config_path=os.path.join(TMPROOT, "config.json"),
+                           no_audit=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
+        app.selected_name = "shop"
+        app.query_one("#apps", tui.DataTable).focus()
+        app.action_import_()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.ImportScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#bundle"))
+        app.screen.query_one("#bundle", tui.Input).value = bundle
+        await pilot.pause(0.2)
+        await click(pilot, app, "#dry")
+        closed = await wait_for(
+            pilot, lambda: not isinstance(app.screen, tui.ImportScreen))
+        check("import preview dialog closes", closed)
+        finished = await wait_for(pilot, lambda: not app.runner.is_running,
+                                  timeout=60)
+        check("import preview command finishes", finished)
+        await pilot.pause(0.3)
+        check("import preview logged",
+              any("import preview" in line for line in app.log_history),
+              app.log_history[-4:])
+        state["n"] = 0
+        await pilot.press("r")
+        check("app responsive after import preview", await wait_for(
+            pilot, lambda: state["n"] > 0))
+        await pilot.press("i")
+        check("import opens again after preview", await wait_for(
+            pilot, lambda: isinstance(app.screen, tui.ImportScreen)))
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        check("escape still works after import preview",
+              not isinstance(app.screen, tui.ImportScreen))
+
+
 async def test_error_and_stale():
     print("app: error card and stale-on-failure")
     runner = FakeRunner()
@@ -618,6 +754,8 @@ def main():
             shutil.rmtree(tmp, ignore_errors=True)
         asyncio.run(test_error_and_stale())
         asyncio.run(test_modal_safety())
+        asyncio.run(test_import_preview_keeps_keys())
+        test_speed_paths()
         test_cli_runner()
     finally:
         shutil.rmtree(TMPROOT, ignore_errors=True)

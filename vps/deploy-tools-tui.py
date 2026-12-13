@@ -156,8 +156,17 @@ class CliResult:
     timed_out: bool = False
 
 
-def _volume_rows(apps: List[Any]) -> List[Dict[str, Any]]:
+def _volume_rows(apps: List[Any],
+                 sizes: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
+    """Volume/readiness rows. Sizes are filled later in a background worker.
+
+    Computing `docker system df -v` / per-volume `du` on the refresh path is
+    what made opening the TUI (and every refresh) slow on hosts with many
+    volumes, so the snapshot starts with `size = -1` ("?") and the UI fills the
+    numbers in afterwards without blocking input.
+    """
     rows: List[Dict[str, Any]] = []
+    sizes = sizes or {}
     seen: Dict[str, List[str]] = {}
     for app in apps:
         for ci in app.containers:
@@ -167,7 +176,7 @@ def _volume_rows(apps: List[Any]) -> List[Dict[str, Any]]:
     for app in apps:
         for ci in app.containers:
             for vol, target in ci.named_volumes:
-                size = core.volume_size(vol)
+                size = sizes.get(vol, -1)
                 suggested = os.path.join(core.STD_DATA_ROOT, app.name, ci.name)
                 blockers: List[str] = []
                 if len(seen.get(vol, [])) > 1:
@@ -676,9 +685,11 @@ class ImportScreen(FocusModal):
     FOCUS_ID = "#bundle"
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, bundles: Optional[List[Dict[str, Any]]] = None):
+    def __init__(self, bundles: Optional[List[Dict[str, Any]]] = None,
+                 scanning: bool = False):
         super().__init__()
         self.bundles = list(bundles or [])
+        self.scanning = scanning
 
     def _options(self) -> List[Tuple[str, str]]:
         opts: List[Tuple[str, str]] = []
@@ -689,10 +700,15 @@ class ImportScreen(FocusModal):
             opts.append((f"{app}{b['name']} · {core.human_size(b.get('size', 0))} · {when}",
                          b["path"]))
         if not opts:
-            opts.append(("(no bundles found — type a path below)", ""))
+            if self.scanning:
+                opts.append(("(scanning the usual folders…)", ""))
+            else:
+                opts.append(("(no bundles found — type a path below)", ""))
         return opts
 
     def _describe(self, path: str) -> str:
+        if self.scanning and not path:
+            return "Looking for bundles in /opt/docker/backup, ~/bundles, ~/backup and the current folder…"
         if not path:
             return ("Pick a bundle above, or type the full path to a .tar.gz "
                     "exported by this tool.")
@@ -713,7 +729,8 @@ class ImportScreen(FocusModal):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Static(Text("Restore a bundle"), classes="title", markup=False)
+            yield Static(Text("Import a bundle (restore)"), classes="title",
+                         markup=False)
             yield Static(Text(
                 "I look in /opt/docker/backup, ~/bundles, ~/backup and the "
                 "current folder. Preview first; Apply asks you to type the app "
@@ -725,13 +742,13 @@ class ImportScreen(FocusModal):
                         id="bundle")
             yield Static(Text(""), id="bundle-info", classes="muted",
                          markup=False)
-            yield Label("Restore under a new name (optional)")
+            yield Label("Import under a new name (optional)")
             yield Input(placeholder="leave empty to keep the bundle name",
                         id="rename")
-            yield Checkbox("start with docker compose up -d after restore",
+            yield Checkbox("start with docker compose up -d after import",
                            id="start")
             with Horizontal(classes="buttons"):
-                yield Button("Dry run", id="dry", variant="primary")
+                yield Button("Preview", id="dry", variant="primary")
                 yield Button("Apply", id="apply")
                 yield Button("Cancel", id="cancel")
 
@@ -741,6 +758,30 @@ class ImportScreen(FocusModal):
                 Text(self._describe(path), markup=False))
         except Exception:  # noqa: BLE001
             pass
+
+    def set_bundles(self, bundles: List[Dict[str, Any]]) -> None:
+        """Called from the discovery worker; safe if the dialog is gone."""
+        if not getattr(self, "is_mounted", False):
+            return
+        self.bundles = list(bundles or [])
+        self.scanning = False
+        try:
+            self.query_one("#bundle-select", Select).set_options(self._options())
+        except Exception:  # noqa: BLE001
+            pass
+        first = self.bundles[0]["path"] if len(self.bundles) == 1 else ""
+        if first:
+            try:
+                self.query_one("#bundle", Input).value = first
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_info(first)
+        if not self.bundles:
+            try:
+                self.app.notify("no bundles found in the usual folders",
+                               severity="warning")
+            except Exception:  # noqa: BLE001
+                pass
 
     def on_select_changed(self, event: Any) -> None:
         value = getattr(event, "value", "") or ""
@@ -754,6 +795,9 @@ class ImportScreen(FocusModal):
 
     def on_mount(self) -> None:
         super().on_mount()
+        if self.scanning:
+            self._update_info("")
+            return
         first = self.bundles[0]["path"] if len(self.bundles) == 1 else ""
         if first:
             try:
@@ -976,7 +1020,7 @@ KEYS
   a  network: inspect caddy_net, then declare it in the compose file
   m  volume → folder: move a Docker volume to a normal folder (verified)
   e  backup: pack this app into one .tar.gz bundle
-  i  restore: pick a bundle from the usual folders (or type a path)
+  i  import: pick a bundle and restore it on this host
   f  repair: guided fix loop (volumes, network, paths, sqlite); preview first
   s  settings: caddy root, data root, log height, theme, audit
   p/u/o  filter: problems / running / stopped (press again to clear)
@@ -1151,7 +1195,7 @@ class InventoryApp(App[None]):
         Binding("a", "add_network", "Network"),
         Binding("m", "migrate", "Volume→folder"),
         Binding("e", "export", "Backup"),
-        Binding("i", "import_", "Restore"),
+        Binding("i", "import_", "Import"),
         Binding("f", "fix", "Repair"),
         Binding("s", "settings", "Settings"),
         Binding("p", "toggle_problems", "Problems"),
@@ -1274,6 +1318,7 @@ class InventoryApp(App[None]):
             self._set_banner("config: " + "; ".join(self.config_problems[:3]), True)
             for problem in self.config_problems:
                 self._log("⚠ config: " + problem)
+        self.set_interval(1.0, self._ensure_focus)
         self.refresh_data()
 
     def on_key(self, event: Any) -> None:
@@ -1305,6 +1350,28 @@ class InventoryApp(App[None]):
             if len(self.screen_stack) != 1:
                 return
             self.query_one("#apps", DataTable).focus()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_click(self, event: Any) -> None:
+        """A click on the main background recovers keyboard focus."""
+        try:
+            if len(self.screen_stack) != 1:
+                return
+            if getattr(event, "widget", None) is self:
+                self.query_one("#apps", DataTable).focus()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ensure_focus(self) -> None:
+        """Watchdog: a dead focus target must not make the UI look frozen."""
+        try:
+            if len(self.screen_stack) != 1:
+                return
+            focus = self.focused
+            if (focus is None or not getattr(focus, "is_mounted", False)
+                    or getattr(focus, "screen", None) is not self.screen):
+                self.query_one("#apps", DataTable).focus()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1348,7 +1415,6 @@ class InventoryApp(App[None]):
             self._set_banner("")
         self._update_health()
         self._populate_apps(select_name=self.selected_name)
-        self._update_detail()
         err = sum(1 for i in snapshot.issues if i.sev == "err")
         warn = sum(1 for i in snapshot.issues if i.sev == "warn")
         took = f" in {elapsed:.2f}s" if elapsed else ""
@@ -1360,6 +1426,52 @@ class InventoryApp(App[None]):
             self._set_banner(
                 "No apps found. Scanned: " + (", ".join(roots) or "(none)") +
                 " — press s to add a service root, or run `search`.", False)
+        if any((row.get("size", -1) < 0) for row in snapshot.volumes):
+            self.refresh_volume_sizes()
+
+    # ---- volume sizes (never on the refresh critical path) --------------
+    @work(thread=True, group="sizes", exclusive=True)
+    def refresh_volume_sizes(self) -> None:
+        snapshot = self.snapshot
+        if not snapshot or not snapshot.volumes:
+            return
+        wanted: List[str] = []
+        for row in snapshot.volumes:
+            if row.get("size", -1) >= 0:
+                continue
+            vol = row.get("volume") or ""
+            if vol and vol not in wanted:
+                wanted.append(vol)
+        if not wanted:
+            return
+        sizes: Dict[str, int] = {}
+        for vol in wanted:
+            try:
+                sizes[vol] = core.volume_size(vol)
+            except Exception:  # noqa: BLE001
+                sizes[vol] = -1
+        try:
+            self.call_from_thread(self._apply_volume_sizes, sizes)
+        except Exception:  # noqa: BLE001 - app may be closing
+            pass
+
+    def _apply_volume_sizes(self, sizes: Dict[str, int]) -> None:
+        if not self.snapshot:
+            return
+        free = core.free_space(core.STD_DATA_ROOT)
+        for row in self.snapshot.volumes:
+            size = sizes.get(row.get("volume") or "", row.get("size", -1))
+            row["size"] = size
+            blockers = [b for b in (row.get("blockers") or [])
+                        if b != "LOW_DISK"]
+            if free and size and size > 0 and free < size * 1.15:
+                blockers.append("LOW_DISK")
+            row["blockers"] = blockers
+            row["ready"] = not blockers
+        try:
+            self._render_volumes(self._selected_app())
+        except Exception:  # noqa: BLE001
+            pass
 
     def _refresh_failed(self, exc: Exception) -> None:
         self.busy = False
@@ -1552,37 +1664,70 @@ class InventoryApp(App[None]):
             return
         if event.data_table.id == "apps" and event.row_key.value:
             self.selected_name = str(event.row_key.value)
-            self._update_detail()
+            self._update_detail(only_active=True)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id == "apps" and event.row_key.value:
             self.selected_name = str(event.row_key.value)
-            self._update_detail()
+            self._update_detail(only_active=True)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "filter":
             self.filter_text = event.value
-            self._populate_apps()
+            # Debounce: rebuilding the table on every keystroke is slow on
+            # hosts with many apps, and most people type faster than that.
+            try:
+                old = getattr(self, "_filter_timer", None)
+                if old is not None:
+                    old.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._filter_timer = self.set_timer(0.06, self._populate_apps)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "filter":
             self.query_one("#apps", DataTable).focus()
 
     # ---- detail views ---------------------------------------------------
-    def _update_detail(self) -> None:
+    def _active_tab(self) -> str:
+        try:
+            return str(self.query_one("#tabs", TabbedContent).active or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _update_detail(self, only_active: bool = False) -> None:
         # A queued row-highlight can arrive while the screen is shutting down.
         try:
             self.query_one("#overview", Static)
         except Exception:  # noqa: BLE001
             return
         app = self._selected_app()
-        self._render_overview(app)
-        self._render_containers(app)
-        self._render_issues(app)
-        self._render_networks()
-        self._render_volumes(app)
-        self._render_domains(app)
-        self._render_git(app)
+        if not only_active:
+            self._render_overview(app)
+            self._render_containers(app)
+            self._render_issues(app)
+            self._render_networks()
+            self._render_volumes(app)
+            self._render_domains(app)
+            self._render_git(app)
+            return
+        # Moving the cursor only needs the visible tab; rendering all seven
+        # tabs on every keystroke is what made the app feel sluggish.
+        renderers = {
+            "tab-overview": lambda: self._render_overview(app),
+            "tab-containers": lambda: self._render_containers(app),
+            "tab-issues": lambda: self._render_issues(app),
+            "tab-networks": lambda: self._render_networks(),
+            "tab-volumes": lambda: self._render_volumes(app),
+            "tab-domains": lambda: self._render_domains(app),
+            "tab-git": lambda: self._render_git(app),
+        }
+        renderer = renderers.get(self._active_tab())
+        if renderer:
+            renderer()
+
+    def on_tabbed_content_tab_activated(self, event: Any) -> None:
+        self._update_detail(only_active=True)
 
     def _render_overview(self, app: Optional[Any]) -> None:
         view = self.query_one("#overview", Static)
@@ -1792,6 +1937,16 @@ class InventoryApp(App[None]):
 
     def _end_op(self, result: CliResult, label: str, refresh_after: bool) -> None:
         self.busy = False
+        # A finished command must not leave the keyboard without a live focus
+        # target; that is indistinguishable from a frozen app.
+        try:
+            if len(self.screen_stack) == 1:
+                focus = self.focused
+                if (focus is None or not getattr(focus, "is_mounted", False)
+                        or getattr(focus, "screen", None) is not self.screen):
+                    self.query_one("#apps", DataTable).focus()
+        except Exception:  # noqa: BLE001
+            pass
         if result.timed_out:
             self._log(core.problem_text(
                 f"{label} timed out",
@@ -1991,11 +2146,21 @@ class InventoryApp(App[None]):
             self._confirm_then_run(argv, "import", danger=True,
                                    require_text=target)
 
+        screen = ImportScreen([], scanning=True)
+        self.push_screen(screen, done)
+        self._discover_bundles(screen)
+
+    @work(thread=True, group="bundles", exclusive=True)
+    def _discover_bundles(self, screen: ImportScreen) -> None:
+        """Scan for bundles off the UI thread; the dialog opens immediately."""
         try:
             bundles = core.discover_bundles()
         except Exception:  # noqa: BLE001 - a picker is a convenience, not a gate
             bundles = []
-        self.push_screen(ImportScreen(bundles), done)
+        try:
+            self.call_from_thread(screen.set_bundles, bundles)
+        except Exception:  # noqa: BLE001 - dialog may have been closed
+            pass
 
     def action_fix(self) -> None:
         if self._typing():

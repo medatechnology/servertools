@@ -43,7 +43,7 @@ model, and where config/audit/cache live.
 | `a` | network (add-network, preview first) |
 | `m` | volume → folder (migrate-vol) |
 | `e` | backup (export) |
-| `i` | restore (import bundle picker) |
+| `i` | import / restore a bundle (picker opens immediately) |
 | `f` | repair (fix --fix-all, preview first) |
 | `s` | settings |
 | `p` / `u` / `o` | problems / running / stopped filter |
@@ -127,15 +127,22 @@ per CLI/TUI action, 5 × 1 MiB rotation. Disable with `--no-audit` or
 
 ## Speed
 
-The core caches normalized `docker compose config` output (memory +
-`~/.cache/deploy-tools/compose/`, keyed on the compose file, `.env` and the
-compose plugin version) and runs the per-app calls in parallel, so a refresh
-only re-reads apps that actually changed. Volume sizes come from one
-`docker system df -v` instead of one `docker volume inspect` + `du` per volume.
-The log line shows the refresh duration; Settings can turn the compose cache
-off (or use `--no-cache` on the CLI).
+- `i` opens the import picker immediately; the folder scan runs in a worker and
+  fills the list when ready (it can never freeze the UI).
+- Volume sizes are **not** computed during a refresh. Rows show `?` first and a
+  background worker fills the sizes in afterwards (the tab updates itself).
+- Only the visible detail tab is re-rendered when you move the app cursor; a
+  full refresh renders everything once. Filter typing is debounced.
+- The core caches normalized `docker compose config` output (memory +
+  `~/.cache/deploy-tools/compose/`, keyed on the compose file, `.env`,
+  referenced `env_file` files, the `${VAR}` environment and the compose plugin
+  version) and runs the per-app calls in parallel, so a refresh only re-reads
+  apps that actually changed. `--no-cache` / Settings can disable it.
+- Volume sizes in the core come from one `docker system df -v` instead of one
+  `docker volume inspect` + `du` per volume.
+- The log line shows the refresh duration.
 
-## Restore picker
+## Import (restore) picker
 
 `i` lists the bundles found in `/opt/docker/backup`, `~/bundles`, `~/backup`
 and the current folder, newest first, with app/date/size and a manifest

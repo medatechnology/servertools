@@ -1202,6 +1202,27 @@ def main():
         check("cache first read", first is not None and err1 is None, first)
         check("cache avoids second subprocess", calls["n"] == 1, calls)
         check("cache returns same result", second == first, (second, first))
+
+        # env_file inputs are fingerprinted too (most real compose files use it)
+        cf_env = os.path.join(tmp, "compose-env.yml")
+        env_file = os.path.join(tmp, ".env")
+        with open(cf_env, "w") as f:
+            f.write("services:\n  fe:\n    image: nginx:1.27\n"
+                    "    env_file: .env\n")
+        with open(env_file, "w") as f:
+            f.write("A=1\n")
+        inv._COMPOSE_NORM_MEM.clear()
+        before = calls["n"]
+        e1, ee1 = inv.normalize_compose(cf_env)
+        e2, ee2 = inv.normalize_compose(cf_env)
+        check("env_file compose is cached", calls["n"] - before == 1,
+              calls["n"] - before)
+        check("env_file compose result", e1 is not None and ee1 is None, e1)
+        os.utime(env_file, (time.time() + 5, time.time() + 5))
+        e3, ee3 = inv.normalize_compose(cf_env)
+        check("env_file change busts the cache", calls["n"] - before == 2,
+              calls["n"] - before)
+        check("env_file recompute result", e3 is not None and ee3 is None, e3)
     finally:
         (inv.compose, inv.COMPOSE_CACHE_DIR, inv.COMPOSE_CACHE_ENABLED,
          _mem) = old_speed
