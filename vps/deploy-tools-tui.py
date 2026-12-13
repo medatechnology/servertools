@@ -194,6 +194,7 @@ def default_loader(caddy_root: Optional[str], extra_roots: List[str],
             "cannot reach the Docker daemon", fixes=["docker info"])
     if health.get("compose_problem"):
         raise health["compose_problem"]
+    core.COMPOSE_VERSION = health.get("compose") or ""
     apps, ctx = core.build_inventory(caddy_root, extra_roots)
     ctx["docker_health"] = health
     if include_git:
@@ -654,14 +655,55 @@ class ImportScreen(FocusModal):
     FOCUS_ID = "#bundle"
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
+    def __init__(self, bundles: Optional[List[Dict[str, Any]]] = None):
+        super().__init__()
+        self.bundles = list(bundles or [])
+
+    def _options(self) -> List[Tuple[str, str]]:
+        opts: List[Tuple[str, str]] = []
+        for b in self.bundles[:50]:
+            app = f"{b['app']} · " if b.get("app") else ""
+            when = time.strftime("%Y-%m-%d %H:%M",
+                                 time.localtime(b.get("mtime", time.time())))
+            opts.append((f"{app}{b['name']} · {core.human_size(b.get('size', 0))} · {when}",
+                         b["path"]))
+        if not opts:
+            opts.append(("(no bundles found — type a path below)", ""))
+        return opts
+
+    def _describe(self, path: str) -> str:
+        if not path:
+            return ("Pick a bundle above, or type the full path to a .tar.gz "
+                    "exported by this tool.")
+        if not os.path.isfile(path):
+            return f"That path is not a file: {path}"
+        try:
+            manifest, problems, _legacy = core.read_bundle_manifest(path)
+        except Exception:  # noqa: BLE001
+            manifest, problems = None, ["cannot read the bundle"]
+        if not manifest:
+            return ("This file does not look like a bundle: "
+                    + (problems[0] if problems else "unreadable"))
+        containers = manifest.get("containers") or []
+        return (f"Bundle app: {manifest.get('app') or '?'} · "
+                f"{len(containers)} container(s) · "
+                f"verify {manifest.get('verify') or 'hash'} · "
+                f"{core.human_size(os.path.getsize(path))}")
+
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Static(Text("Import a bundle"), classes="title", markup=False)
-            yield Static(Text("Preview first. Apply asks for the app name again."),
-                         classes="muted", markup=False)
-            yield Label("Bundle path")
-            yield Input(placeholder="/root/bundles/bundle-shop-….tar.gz",
+            yield Static(Text("Restore a bundle"), classes="title", markup=False)
+            yield Static(Text(
+                "I look in /opt/docker/backup, ~/bundles, ~/backup and the "
+                "current folder. Preview first; Apply asks you to type the app "
+                "name again."), classes="muted", markup=False)
+            yield Label("Found bundles (newest first)")
+            yield Select(self._options(), id="bundle-select")
+            yield Label("or type the bundle path")
+            yield Input(placeholder="/opt/docker/backup/bundle-shop-….tar.gz",
                         id="bundle")
+            yield Static(Text(""), id="bundle-info", classes="muted",
+                         markup=False)
             yield Label("Restore under a new name (optional)")
             yield Input(placeholder="leave empty to keep the bundle name",
                         id="rename")
@@ -672,16 +714,51 @@ class ImportScreen(FocusModal):
                 yield Button("Apply", id="apply")
                 yield Button("Cancel", id="cancel")
 
+    def _update_info(self, path: str) -> None:
+        try:
+            self.query_one("#bundle-info", Static).update(
+                Text(self._describe(path), markup=False))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_select_changed(self, event: Any) -> None:
+        value = getattr(event, "value", "") or ""
+        if not value:
+            return
+        try:
+            self.query_one("#bundle", Input).value = str(value)
+        except Exception:  # noqa: BLE001
+            pass
+        self._update_info(str(value))
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        first = self.bundles[0]["path"] if len(self.bundles) == 1 else ""
+        if first:
+            try:
+                self.query_one("#bundle", Input).value = first
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_info(first)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
             self.dismiss(None)
             return
-        bundle = self.query_one("#bundle", Input).value.strip()
+        typed = self.query_one("#bundle", Input).value.strip()
+        selected = self.query_one("#bundle-select", Select).value
+        bundle = typed or (str(selected) if selected else "")
         if not bundle:
-            self.app.notify("choose a bundle path", severity="error")
+            self.app.notify("pick a bundle in the list, or type its path",
+                            severity="error")
+            return
+        bundle = os.path.expanduser(bundle)
+        if not os.path.isfile(bundle):
+            self._update_info(bundle)
+            self.app.notify("that bundle file does not exist", severity="error")
             return
         self.dismiss({
-            "bundle": bundle,
+            "bundle": os.path.abspath(bundle),
             "rename": self.query_one("#rename", Input).value.strip() or None,
             "start": self.query_one("#start", Checkbox).value,
             "apply": event.button.id == "apply",
@@ -701,16 +778,24 @@ class FixScreen(FocusModal):
         self.items = items
 
     def compose(self) -> ComposeResult:
-        lines = [f"{i['kind']}: {i.get('app', '')} {i.get('container', '')} "
-                 f"{i.get('volume', '')}" for i in self.items[:12]]
+        lines: List[str] = []
+        for i in self.items[:12]:
+            lines.append(f"• {i.get('title') or i['kind']}")
+            desc = (i.get("description") or "").strip()
+            if desc:
+                lines.append(f"   {desc.splitlines()[0]}")
+            for b in i.get("blockers") or []:
+                lines.append(f"   ! {b['kind']} at {b['dst']}")
         if len(self.items) > 12:
-            lines.append(f"… and {len(self.items) - 12} more")
+            lines.append(f"… and {len(self.items) - 12} more items")
         with Vertical(id="dialog"):
-            yield Static(Text("Fix — fail-soft migration loop"),
+            yield Static(Text("Repair — guided, fail-soft, preview first"),
                          classes="title", markup=False)
             yield Static(Text("\n".join(lines) or "nothing to fix"),
                          classes="body", markup=False)
-            yield Static(Text("Dry run shows the plan; Apply can move data."),
+            yield Static(Text("Dry run only reads and prints the plan. Apply can "
+                              "move files/data and asks for confirmation; blockers "
+                              "make it stop safely instead of guessing."),
                          classes="muted", markup=False)
             with Horizontal(classes="buttons"):
                 yield Button("Dry run", id="dry", variant="primary")
@@ -753,9 +838,18 @@ class SettingsScreen(FocusModal):
             yield Label("Command timeout (seconds)")
             yield Input(value=str(cfg.get("command_timeout", 900)),
                         id="timeout", type="integer")
-            yield Label("Log lines")
+            yield Label("Log lines kept")
             yield Input(value=str(cfg.get("log_lines", 5000)),
                         id="log-lines", type="integer")
+            yield Label("Log pane height (percent of screen)")
+            yield Input(value=str(cfg.get("log_height", 50)),
+                        id="log-height", type="integer")
+            yield Label("Extra bundle folders (comma separated)")
+            yield Input(value=", ".join(cfg.get("bundle_dirs") or []),
+                        id="bundle-dirs")
+            yield Checkbox("cache `docker compose config` (much faster refreshes)",
+                           value=bool(cfg.get("compose_cache", True)),
+                           id="compose-cache")
             yield Label("Theme")
             yield Select([("Dark", "textual-dark"), ("Light", "textual-light")],
                          id="theme",
@@ -775,12 +869,18 @@ class SettingsScreen(FocusModal):
         try:
             timeout = int(self.query_one("#timeout", Input).value or "900")
             lines = int(self.query_one("#log-lines", Input).value or "5000")
+            height = int(self.query_one("#log-height", Input).value or "50")
         except ValueError:
-            self.app.notify("timeout and log lines must be integers",
+            self.app.notify("timeout, log lines and log height must be integers",
                             severity="error")
+            return None
+        if not 10 <= height <= 90:
+            self.app.notify("log height must be 10..90 (percent)", severity="error")
             return None
         root_text = self.query_one("#service-roots", Input).value
         roots = [x.strip() for x in re.split(r"[,;\n]", root_text) if x.strip()]
+        bundle_text = self.query_one("#bundle-dirs", Input).value
+        bundle_dirs = [x.strip() for x in re.split(r"[,;\n]", bundle_text) if x.strip()]
         caddy = self.query_one("#caddy-root", Input).value.strip()
         theme = self.query_one("#theme", Select).value
         return {
@@ -790,6 +890,9 @@ class SettingsScreen(FocusModal):
                          or core.DEFAULT_STD_DATA_ROOT,
             "command_timeout": timeout,
             "log_lines": lines,
+            "log_height": height,
+            "bundle_dirs": bundle_dirs,
+            "compose_cache": self.query_one("#compose-cache", Checkbox).value,
             "theme": str(theme),
             "dry_run_default": self.query_one("#dry-default", Checkbox).value,
             "audit_log": self.query_one("#audit", Checkbox).value,
@@ -806,6 +909,9 @@ class SettingsScreen(FocusModal):
             self.query_one("#data-root", Input).value = cfg["data_root"]
             self.query_one("#timeout", Input).value = str(cfg["command_timeout"])
             self.query_one("#log-lines", Input).value = str(cfg["log_lines"])
+            self.query_one("#log-height", Input).value = str(cfg["log_height"])
+            self.query_one("#bundle-dirs", Input).value = ""
+            self.query_one("#compose-cache", Checkbox).value = bool(cfg["compose_cache"])
             self.query_one("#theme", Select).value = cfg["theme"]
             self.query_one("#dry-default", Checkbox).value = cfg["dry_run_default"]
             self.query_one("#audit", Checkbox).value = cfg["audit_log"]
@@ -829,27 +935,49 @@ class HelpScreen(FocusModal):
     BINDINGS = [Binding("escape", "close", "Close")]
 
     HELP = """\
+WHAT THIS SCREEN IS
+  A live, read-only picture of your Docker host. Select an app on the left and
+  the right side shows its containers, volumes, domains and issues. Nothing is
+  changed until you open an action and press Apply (and confirm).
+
 KEYS
-  r  refresh truth            d  doctor selected/all
-  g  doctor --check-git       a  add-network (preview first)
-  m  migrate-vol              e  export
-  i  import                   f  fix --fix-all
-  s  settings                 :  command palette
-  p  problems only            u  running only
-  o  stopped only             v  cycle sort
-  c  copy selected fix        y  copy log
-  t  theme                    /  filter
-  ?  this help                q  quit
-  x  cancel a running command
+  r  refresh the picture (reads Docker again)
+  d  health check for the selected app (read-only: what is wrong + how to fix)
+  g  git check: asks the app's git remote if it still answers (network, 10s)
+  a  network: inspect caddy_net, then declare it in the compose file
+  m  volume → folder: move a Docker volume to a normal folder (verified)
+  e  backup: pack this app into one .tar.gz bundle
+  i  restore: pick a bundle from the usual folders (or type a path)
+  f  repair: guided fix loop (volumes, network, paths, sqlite); preview first
+  s  settings: caddy root, data root, log height, theme, audit
+  p/u/o  filter: problems / running / stopped (press again to clear)
+  v  sort  |  /  filter text  |  c  copy fix  |  y  copy log
+  h or ?  this help  |  :  command palette  |  x  cancel a running command
+  Ctrl+↑ / Ctrl+↓  make the log pane bigger / smaller (saved in settings)
+
+WHAT THE ACTIONS MEAN
+  Health check (d)   reads only. Shows compose errors, caddy/domain wiring,
+                     network reachability, ports, restarts, log/image policy.
+  Git check (g)      also verifies each app's git remote URL still answers.
+  Network (a)        never creates blindly: it inspects existing networks and
+                     can reuse a similarly named one before touching compose.
+  Volume→folder (m)  copies a named volume into a folder, verifies the copy,
+                     switches compose to a bind mount and keeps the old volume
+                     as a backup. `Repair` can do this for all apps at once.
+  Backup/Restore     one file carries compose + data + caddy site. Restore finds
+                     bundles in /opt/docker/backup, ~/bundles and the cwd.
+  Repair (f)         walks the drift it detected, one item at a time. Preview
+                     runs the same command with --dry-run; Apply asks again.
 
 SAFETY
-  Mutations start as dry-run. Apply adds --yes only after a confirmation.
-  Import apply asks you to type the app name first.
-  No command runs from a single accidental keypress.
+  Every mutation starts as a dry run. Apply is a second, explicit confirmation.
+  Restore additionally asks you to type the app name. Data destinations are
+  never merged: a collision makes the tool ask you, or refuse safely.
 
-CONFIG / AUDIT
-  config: ~/.config/deploy-tools/config.json (or --config)
-  audit : ~/.local/state/deploy-tools/audit.jsonl
+FILES
+  config : ~/.config/deploy-tools/config.json  (or --config)
+  audit  : ~/.local/state/deploy-tools/audit.jsonl
+  cache  : ~/.cache/deploy-tools/compose/  (safe to delete; speeds up refresh)
 """
 
     def compose(self) -> ComposeResult:
@@ -954,7 +1082,8 @@ Screen { layout: vertical; }
     height: 1fr;
 }
 #log {
-    height: 9;
+    height: 50%;
+    min-height: 6;
     border-top: solid $primary;
 }
 #status {
@@ -974,13 +1103,13 @@ class InventoryApp(App[None]):
     TITLE = "deploy-tools"
     BINDINGS = [
         Binding("r", "refresh", "Refresh"),
-        Binding("d", "doctor", "Doctor"),
+        Binding("d", "doctor", "Health check"),
         Binding("g", "git_probe", "Git check"),
         Binding("a", "add_network", "Network"),
-        Binding("m", "migrate", "Migrate"),
-        Binding("e", "export", "Export"),
-        Binding("i", "import_", "Import"),
-        Binding("f", "fix", "Fix"),
+        Binding("m", "migrate", "Volume→folder"),
+        Binding("e", "export", "Backup"),
+        Binding("i", "import_", "Restore"),
+        Binding("f", "fix", "Repair"),
         Binding("s", "settings", "Settings"),
         Binding("p", "toggle_problems", "Problems"),
         Binding("u", "toggle_running", "Running"),
@@ -990,7 +1119,10 @@ class InventoryApp(App[None]):
         Binding("y", "copy_log", "Copy log"),
         Binding("t", "theme", "Theme"),
         Binding("slash", "filter", "Filter"),
-        Binding("question_mark", "help", "Help"),
+        Binding("h", "help", "Help"),
+        Binding("question_mark", "help", "Help", show=False),
+        Binding("ctrl+up", "log_bigger", "Bigger log", show=False),
+        Binding("ctrl+down", "log_smaller", "Smaller log", show=False),
         Binding("colon", "palette", "Command"),
         Binding("x", "cancel", "Cancel cmd"),
         Binding("q", "quit", "Quit"),
@@ -1030,6 +1162,10 @@ class InventoryApp(App[None]):
         self.small_terminal = False
         self.size_warning_shown = False
         self._suppress_highlight = False
+        try:
+            self.log_height = max(10, min(90, int(self.config.get("log_height", 50))))
+        except (TypeError, ValueError):
+            self.log_height = 50
 
     # ---- lifecycle ------------------------------------------------------
     def _global_args(self) -> List[str]:
@@ -1088,6 +1224,7 @@ class InventoryApp(App[None]):
     def on_mount(self) -> None:
         self._setup_tables()
         self._apply_theme(core.TUI_THEME)
+        self._apply_log_height(self.log_height)
         self._check_size()
         self._log(f"deploy-tools TUI · config {self.config_path}")
         if self.config_problems:
@@ -1112,12 +1249,13 @@ class InventoryApp(App[None]):
     @work(thread=True, exclusive=True, group="refresh")
     def refresh_data(self) -> None:
         self.call_from_thread(self._begin_refresh)
+        started = time.time()
         try:
             snapshot = self.loader(self.caddy_root, self.extra_roots, True)
         except Exception as exc:  # noqa: BLE001 - rendered as a card
             self.call_from_thread(self._refresh_failed, exc)
             return
-        self.call_from_thread(self._refresh_ok, snapshot)
+        self.call_from_thread(self._refresh_ok, snapshot, time.time() - started)
 
     def _begin_refresh(self) -> None:
         self.busy = True
@@ -1125,7 +1263,7 @@ class InventoryApp(App[None]):
         if not self.small_terminal:
             self._set_banner("")
 
-    def _refresh_ok(self, snapshot: Snapshot) -> None:
+    def _refresh_ok(self, snapshot: Snapshot, elapsed: float = 0.0) -> None:
         self.snapshot = snapshot
         self.stale = False
         self.error_text = ""
@@ -1138,9 +1276,10 @@ class InventoryApp(App[None]):
         self._update_detail()
         err = sum(1 for i in snapshot.issues if i.sev == "err")
         warn = sum(1 for i in snapshot.issues if i.sev == "warn")
-        self._set_status(f"refreshed {time.strftime('%H:%M:%S')} · "
+        took = f" in {elapsed:.2f}s" if elapsed else ""
+        self._set_status(f"refreshed {time.strftime('%H:%M:%S')}{took} · "
                          f"{len(snapshot.apps)} apps · {err} err · {warn} warn")
-        self._log(f"refresh: {len(snapshot.apps)} apps, {err} err, {warn} warn")
+        self._log(f"refresh: {len(snapshot.apps)} apps, {err} err, {warn} warn{took}")
         if not snapshot.apps and not self.small_terminal:
             roots = snapshot.ctx.get("services_roots") or []
             self._set_banner(
@@ -1208,6 +1347,37 @@ class InventoryApp(App[None]):
 
     def _set_status(self, text: str) -> None:
         self.query_one("#status", Static).update(Text(short(text, 180)))
+
+    def _apply_log_height(self, height: Any = None) -> None:
+        try:
+            pct = int(height if height is not None
+                      else self.config.get("log_height", 50))
+        except (TypeError, ValueError):
+            pct = 50
+        self.log_height = max(10, min(90, pct))
+        try:
+            self.query_one("#log", RichLog).styles.height = f"{self.log_height}%"
+        except Exception:  # noqa: BLE001 - before mount or without a log pane
+            pass
+
+    def _bump_log(self, delta: int) -> None:
+        if self._typing():
+            return
+        self._apply_log_height(getattr(self, "log_height", 50) + delta)
+        cfg = dict(self.config)
+        cfg["log_height"] = self.log_height
+        path, problems = core.save_config(cfg, self.config_path)
+        if problems:
+            self.notify("log size changed for this session only", severity="warning")
+        else:
+            self.config = cfg
+            self.notify(f"log pane {self.log_height}% (saved)", timeout=2)
+
+    def action_log_bigger(self) -> None:
+        self._bump_log(5)
+
+    def action_log_smaller(self) -> None:
+        self._bump_log(-5)
 
     def _log(self, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -1746,7 +1916,11 @@ class InventoryApp(App[None]):
             self._confirm_then_run(argv, "import", danger=True,
                                    require_text=target)
 
-        self.push_screen(ImportScreen(), done)
+        try:
+            bundles = core.discover_bundles()
+        except Exception:  # noqa: BLE001 - a picker is a convenience, not a gate
+            bundles = []
+        self.push_screen(ImportScreen(bundles), done)
 
     def action_fix(self) -> None:
         if self._typing():
@@ -1800,6 +1974,7 @@ class InventoryApp(App[None]):
             if hasattr(self.runner, "global_args"):
                 self.runner.global_args = self._global_args()
             self._apply_theme(self.config.get("theme") or "textual-dark")
+            self._apply_log_height(self.config.get("log_height"))
             try:
                 self.query_one("#log", RichLog).max_lines = int(
                     self.config.get("log_lines") or 5000)

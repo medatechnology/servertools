@@ -21,21 +21,30 @@ The UI refuses to start with a problem card if Textual is missing or is not
 - App table: app, state, container count, issue counts, service root.
 - Detail tabs: Overview, Containers, Issues, Networks, Volumes, Domains, Git.
 - Log pane: commands, streaming output, and the same problem cards as the CLI.
+  It takes ~50% of the height by default; `Ctrl+↑` / `Ctrl+↓` resize it and the
+  height is saved to the config (`log_height`).
 - Settings: Caddy root, extra service roots, data root, command timeout, log
-  lines, theme, dry-run default, audit on/off.
+  lines, log pane height, extra bundle folders, compose cache on/off, theme,
+  dry-run default, audit on/off.
+
+## Help on screen
+
+Press `h` (or `?`) for the help page. It explains what each action is for in
+plain language (health check vs. git check vs. network vs. repair), the safety
+model, and where config/audit/cache live.
 
 ## Keys
 
 | Key | Action |
 |---|---|
 | `r` | refresh truth |
-| `d` | doctor selected/all |
-| `g` | doctor --check-git |
-| `a` | add-network (preview first) |
-| `m` | migrate volume |
-| `e` | export |
-| `i` | import |
-| `f` | fix --fix-all |
+| `d` | health check (doctor) for the selected app |
+| `g` | git check (`doctor --check-git`, network, 10s) |
+| `a` | network (add-network, preview first) |
+| `m` | volume → folder (migrate-vol) |
+| `e` | backup (export) |
+| `i` | restore (import bundle picker) |
+| `f` | repair (fix --fix-all, preview first) |
 | `s` | settings |
 | `p` / `u` / `o` | problems / running / stopped filter |
 | `v` | cycle sort |
@@ -43,11 +52,14 @@ The UI refuses to start with a problem card if Textual is missing or is not
 | `y` | copy log |
 | `t` | toggle theme |
 | `/` | focus filter |
-| `?` | help |
+| `h` / `?` | help page |
+| `Ctrl+↑` / `Ctrl+↓` | bigger / smaller log pane (saved) |
 | `:` | command palette |
 | `x` | cancel a running command |
 | `q` | quit |
 
+The footer uses plain labels (Health check, Git check, Network, Volume→folder,
+Backup, Restore, Repair) so the actions are guessable before reading the help.
 Keys that type a letter do not fire while a filter/input/select is focused.
 
 ## Confirmation model
@@ -97,6 +109,23 @@ per CLI/TUI action, 5 × 1 MiB rotation. Disable with `--no-audit` or
 - Tokens/PATs are redacted from logs and audit.
 - Refresh and long actions run in worker threads; the UI stays responsive.
 - No polling, no auto-remediation, no automatic `--yes`.
+
+## Speed
+
+The core caches normalized `docker compose config` output (memory +
+`~/.cache/deploy-tools/compose/`, keyed on the compose file, `.env` and the
+compose plugin version) and runs the per-app calls in parallel, so a refresh
+only re-reads apps that actually changed. Volume sizes come from one
+`docker system df -v` instead of one `docker volume inspect` + `du` per volume.
+The log line shows the refresh duration; Settings can turn the compose cache
+off (or use `--no-cache` on the CLI).
+
+## Restore picker
+
+`i` lists the bundles found in `/opt/docker/backup`, `~/bundles`, `~/backup`
+and the current folder, newest first, with app/date/size and a manifest
+summary (app, containers, verification). You can also type a path. The CLI
+`import` accepts a file, a folder, or nothing (interactive picker).
 
 ## Tests
 

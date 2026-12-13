@@ -95,14 +95,14 @@ Every command re-reads truth. Order:
 inventory [global-opts] <subcommand> [args]
 
 Global (also accepted after the subcommand):
---json --verbose/-v --no-color --dry-run --yes/-y --debug
+--json --verbose/-v --no-color --dry-run --yes/-y --debug --no-cache
 --config=PATH --no-config --no-audit --data-root=PATH
 --caddy-root=PATH --services-dir=PATH (repeatable)
 
 list [--app=X] [--wide]
      [--stopped | --problems | --volumes | --networks | --domains]
      [--view=full|compact|orphans|drift|...]   # legacy aliases, still work
-doctor [--app=X] [--check-git] [--strict]
+doctor [--app=X] [--check-git] [--explain] [--strict]
 fix [--app=X] [--only=volumes,network,paths,renames] [--fix-all]
 move <app> --to=PATH [--data-to=PATH] [--rename=NEW] [--stop] [--tar]
 migrate-vol <app>/<container> [--data-target=PATH] [--vol=NAME] [--verify=hash|size]
@@ -113,19 +113,24 @@ rename <app>/<old> <new> | rename <app> <new>
 add-network <app> [--reuse=NAME] [--create]
 search [roots...]
 export <app> [-o DIR] [--no-env] [--stop] [--verify=hash|size|none] [--with-git]
-import <bundle.tar.gz> [--rename=NEW] [--service-root=PATH] [--data-root=PATH] [--start]
+import [bundle.tar.gz | folder] [--rename=NEW] [--service-root=PATH] [--data-root=PATH] [--start]
+       # omit the bundle (or pass a folder) to pick from /opt/docker/backup,
+       # ~/bundles, ~/backup and the cwd; newest first, app/date/size shown
+help
 ```
 
 Flag meanings (also in `--help`): `--wide` full paths inline; `--dry-run`
 plan only; `--yes` no prompts (still checks before mutating); `--debug`
-traceback behind an unexpected failure; `--check-git` probe the app's git
-remote (10s, prompts disabled); `--strict` make `doctor` exit 1 on an
-`err` issue; `--data-target` bind dir to copy into; `--vol` restrict to one
-volume; `--verify` how the copy is proven equal; `--force` prune ignores the
-age gate; `--no-env` export without `.env`; `--stop` export from a frozen
-snapshot (restarted afterwards); `--with-git` include `.git/` (default:
-excluded, because `.git/config` can contain a PAT); `--reuse` / `--create`
-disambiguate a missing `caddy_net` when a similarly named network exists.
+traceback behind an unexpected failure; `--no-cache` ignore the compose-config
+cache and re-read docker; `--explain` doctor explains each issue code;
+`--check-git` probe the app's git remote (10s, prompts disabled); `--strict`
+make `doctor` exit 1 on an `err` issue; `--data-target` bind dir to copy into;
+`--vol` restrict to one volume; `--verify` how the copy is proven equal;
+`--force` prune ignores the age gate; `--no-env` export without `.env`;
+`--stop` export from a frozen snapshot (restarted afterwards); `--with-git`
+include `.git/` (default: excluded, because `.git/config` can contain a PAT);
+`--reuse` / `--create` disambiguate a missing `caddy_net` when a similarly
+named network exists.
 
 ## 7. Views (`list`)
 
@@ -211,7 +216,7 @@ rest.
 | `NO_SITE` | warn | running with a published port, no caddy site |
 | `NO_CONTAINER_NAME` | warn | compose service lacks `container_name` while caddy targets it |
 | `NO_RESTART_POLICY` | warn | `restart: no` — will not survive a reboot |
-| `LOG_NO_ROTATE` | warn | `json-file` without `max-size` (disk-full risk) |
+| `LOG_NO_ROTATE` | warn | json-file without `max-size` and no daemon-wide rotation; one aggregated item per app, silenced when daemon.json (+ rootless config) already sets a `local`/rotating driver or `max-size` |
 | `IMAGE_LATEST` | warn | unpinned `:latest`/untagged image |
 | `NAMED_VOLUME` | warn | data in a named volume (→ `migrate-vol`) |
 
@@ -256,6 +261,13 @@ generic app volumes. `migrate-db` is an alias.
 3. Refuse if the bind dir exists and is not empty — **never merge** data.
 4. Free space on the target FS ≥ volume size × 1.15.
 5. Refuse if the tree cannot be fingerprinted (see verify).
+
+Interactive runs that hit a failed preflight explain the blocker in plain
+language and offer to re-run with a different bind folder (all checks run
+again); non-interactive/`--yes` runs refuse safely and print the exact flags
+to resolve it. Mounts that are plumbing (`docker.sock`, `/etc`, `/dev`,
+`/proc`, `/run`, read-only config dirs, single-file mounts) are never treated
+as app data by `fix`/`move`/`export`.
 
 ### Steps
 
@@ -327,14 +339,28 @@ each other.
 
 ## 12. `move`
 
-1. Resolve app → service dir + data dirs (from inspect = truth).
-2. `compose down` (confirm or `--stop`).
-3. Move service dir: same fs → `mv`; cross-fs → tar (or `--tar` forced).
-4. Move each data dir under new `DATA_ROOT/<new_name>/<basename>`.
-5. Rewrite paths in compose, `.env`, `.caddy` sites (with diff + confirm).
+1. Resolve app → service dir + data dirs (from inspect = truth). Plumbing
+   mounts (sockets, config files, read-only binds) are not data and are never
+   moved; project-internal data of a moving service travels with the service
+   directory instead of being re-homed.
+2. Preflight the data plan **before** stopping anything: destination folders
+   are `<DATA_ROOT>/<app>/<original-basename>`; identical basenames from
+   different containers are detected and resolved (container sub-folder) or
+   the user is asked, in plain language, to choose a folder or stop. Existing
+   destinations are never merged.
+3. `compose down` (confirm or `--stop`).
+4. Move service dir: same fs → `mv`; cross-fs → tar (or `--tar` forced).
+5. Move each data dir, then rewrite compose sources (absolute, `./relative`
+   and `${VAR}` via `.env`) plus `.env`/`.caddy` path mentions (diff +
+   confirm). The rewrite is verified: every moved folder must be referenced by
+   its new path and no old path may remain, otherwise everything is rolled
+   back (files + folders).
 6. `compose up -d`.
 7. `--rename=NEW` additionally calls rename logic (service key,
    container_name, depends_on, aliases, caddy upstreams).
+
+When nothing is referenced by the compose file the tool says so and leaves
+that folder alone (interactive) or refuses safely (non-interactive).
 
 ## 13. `rename`
 
@@ -612,10 +638,19 @@ Rules:
 Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
 
 - Views: health bar, filterable app table, Overview / Containers / Issues /
-  Networks / Volumes / Domains / Git, and a bounded log.
-- Actions: refresh, doctor, `doctor --check-git`, add-network, migrate-vol,
-  export, import, fix, settings, help, and a command palette for every
-  subcommand.
+  Networks / Volumes / Domains / Git, and a bounded log. The log pane is ~50%
+  of the height by default; `Ctrl+↑`/`Ctrl+↓` resize it and persist
+  `log_height`.
+- Actions (footer uses plain labels): refresh, health check (doctor), git
+  check, network, volume→folder, backup (export), restore (import), repair
+  (fix), settings, help (`h` or `?`) and a command palette for every
+  subcommand. The help page explains what each action is for, the safety model
+  and where config/audit/cache live.
+- Import shows a picker of the bundles found in `/opt/docker/backup`,
+  `~/bundles`, `~/backup` and the cwd (newest first, app/date/size), plus a
+  manifest summary; a path can still be typed.
+- Repair items carry plain titles/descriptions and show planned data moves and
+  blockers before Apply.
 - Reads call the core directly. Mutations run the same CLI as a subprocess
   with streamed output; no migration/export logic is duplicated.
 - **Preview-first:** every mutating modal defaults to Dry run. Apply adds
@@ -628,7 +663,8 @@ Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
   exits 2 with an install card; child timeout/cancel is reported and the UI
   recovers.
 - **Settings:** Caddy root, extra service roots, data root, command timeout,
-  log lines, theme, dry-run default, audit toggle. No secrets.
+  log lines, log pane height, extra bundle folders, compose cache on/off,
+  theme, dry-run default, audit toggle. No secrets.
 - **Security:** argv arrays only (no shell), Rich `Text` rendering strips ANSI
   and control characters, logs/audit redact PATs and credential URLs.
 - See `TUI.md` for keys, states, and operations.
@@ -638,11 +674,28 @@ Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
 Config file: `~/.config/deploy-tools/config.json` (or `$XDG_CONFIG_HOME`),
 override with `--config` / `INVENTORY_CONFIG`; `--no-config` ignores it.
 Precedence: **CLI > env > config > code default**. Fields: `caddy_root`,
-`services_dirs`, `data_root`, `command_timeout`, `log_lines`, `theme`,
-`dry_run_default`, `audit_log`. Unknown keys are warned and ignored; malformed
-JSON falls back to defaults with a warning; permissions are repaired to 0600.
-`--no-config` and `--config` are additive; existing flags/defaults are
-unchanged.
+`services_dirs`, `data_root`, `command_timeout`, `log_lines`, `log_height`,
+`bundle_dirs`, `compose_cache`, `theme`, `dry_run_default`, `audit_log`.
+Unknown keys are warned and ignored; malformed JSON falls back to defaults with
+a warning; permissions are repaired to 0600. `--no-config` and `--config` are
+additive; existing flags/defaults are unchanged.
+
+### Performance
+
+The read-only inventory is unchanged in output but much cheaper:
+
+- successful `docker compose config` results are cached (memory +
+  `~/.cache/deploy-tools/compose/`, keyed on the compose file, next to it
+  `.env`, and the compose plugin version; skipped for `include:`/`extends:`/
+  `env_file` inputs) and the per-app calls run in parallel (8 workers).
+  `--no-cache` / `compose_cache: false` disables it.
+- Volume sizes come from one `docker system df -v`; the exact
+  `docker volume inspect` + `du` (and any helper-image pull) is used only where
+  a number is required (migrate free-space, export payload).
+- Compose discovery skips hidden and dependency folders (`node_modules`,
+  venv/site-packages, `__pycache__`).
+- The TUI shows the refresh duration and reuses the same caches across
+  refreshes; the fix loop benefits from them too.
 
 Audit: `~/.local/state/deploy-tools/audit.jsonl` (or `$XDG_STATE_HOME`,
 `INVENTORY_AUDIT_LOG`), 0600, one redacted JSON line per action

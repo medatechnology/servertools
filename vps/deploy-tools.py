@@ -26,6 +26,7 @@ Subcommands:
   rename        Rename a service/container (+ rewrite caddy)
   add-network   Ensure external caddy_net (inspect -> reuse/create -> edit)
   search        Manual discovery roots
+  help          Plain-language guide (what each command is for)
 
 See deploy-tools-spec.md for the full design. Author: generated per user spec.
 """
@@ -45,7 +46,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -88,6 +91,44 @@ LEDGER_PATH = os.environ.get("INVENTORY_LEDGER",
                              os.path.expanduser("~/.inventory/migrations.json"))
 LOW_DISK_PCT = 15
 PRUNE_MIN_AGE_DAYS = 7
+
+# ---- user-experience / speed defaults (all overridable in config) -----------
+# TUI console split: percentage of the terminal height for the log/output pane.
+LOG_HEIGHT_DEFAULT = 50
+# Extra directories scanned for exported bundles (besides the cwd).
+BUNDLE_SEARCH_DIRS = [
+    "/opt/docker/backup",
+    "~/bundles",
+    "~/backup",
+]
+# Normalized-compose cache: makes repeated inventory passes (TUI refreshes,
+# fix loops, one-shot CLI calls) skip `docker compose config` for unchanged
+# apps. Keyed on the compose file + .env + compose version; safe by default.
+CACHE_ENABLED = os.environ.get("INVENTORY_NO_CACHE", "") not in ("1", "true", "yes")
+CACHE_ROOT = os.environ.get(
+    "INVENTORY_CACHE_DIR",
+    os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+                 "deploy-tools"))
+COMPOSE_CACHE_DIR = os.path.join(CACHE_ROOT, "compose")
+COMPOSE_CACHE_VERSION = 1
+
+# A bind mount is only "app data" if it is writable and its host side is a
+# real directory. This keeps /var/run/docker.sock, TLS certs, config dirs and
+# other runtime plumbing out of `fix`/`move`/`export`.
+SPECIAL_BIND_PREFIXES = (
+    "/etc/", "/dev/", "/proc/", "/sys/", "/boot/", "/usr/", "/bin/", "/sbin/",
+    "/lib/", "/lib32/", "/lib64/", "/run/", "/var/run/",
+    "/var/lib/docker", "/var/lib/containerd",
+)
+SPECIAL_BIND_SUFFIXES = (".sock",)
+
+# Daemon-wide log defaults: where to look for the effective default driver
+# and rotation options. INVENTORY_DAEMON_CONFIG overrides.
+DAEMON_CONFIG_CANDIDATES = [
+    "/etc/docker/daemon.json",
+    "~/.config/docker/daemon.json",
+]
+ROTATING_LOG_DRIVERS = ("local", "journald", "syslog", "fluentd", "gelf", "awslogs")
 
 # Bundle inside the export tarball. Deliberately tool-specific: a generic
 # `manifest.json` is a common filename and this tool must never squat on a
@@ -135,12 +176,20 @@ CONFIG_DEFAULTS: Dict[str, Any] = {
     "data_root": DEFAULT_STD_DATA_ROOT,
     "command_timeout": 900,
     "log_lines": 5000,
+    "log_height": LOG_HEIGHT_DEFAULT,
+    "bundle_dirs": [],
+    "compose_cache": True,
     "theme": "textual-dark",
     "dry_run_default": True,
     "audit_log": True,
 }
 
 CONFIG_KEYS = set(CONFIG_DEFAULTS)
+
+# Applied from config (kept as globals so the TUI and core agree).
+LOG_HEIGHT = LOG_HEIGHT_DEFAULT
+BUNDLE_DIRS: List[str] = []
+COMPOSE_CACHE_ENABLED = CACHE_ENABLED
 
 APP_TYPES = ["fe", "be", "db", "cache", "worker", "mq", "api", "web", "mobile"]
 ENV_TOKENS = ["dev", "prod", "staging"]
@@ -434,6 +483,7 @@ NEEDS_FILE_TOOLS = {"export", "import"}
 
 def ensure_deps(cmd: str) -> Dict[str, Any]:
     """Check only what this command actually needs."""
+    global COMPOSE_VERSION
     if sys.version_info < (3, 9):
         raise ToolError("python3 is too old",
                         fields=[("needed", "python 3.9+"),
@@ -444,6 +494,7 @@ def ensure_deps(cmd: str) -> Dict[str, Any]:
         health = docker_health()
         if not health.get("ok"):
             raise health["problem"]
+        COMPOSE_VERSION = health.get("compose") or ""
         if health.get("compose_problem"):
             raise health["compose_problem"]
     if cmd in NEEDS_FILE_TOOLS:
@@ -584,6 +635,20 @@ def _validate_config_values(raw: Dict[str, Any]) -> Tuple[Dict[str, Any], List[s
             if not isinstance(value, str) or not value.strip():
                 problems.append("data_root must be a non-empty path")
                 continue
+        elif key == "log_height":
+            if not isinstance(value, int) or isinstance(value, bool) \
+                    or not (10 <= value <= 90):
+                problems.append("log_height must be an integer 10..90 (percent)")
+                continue
+        elif key == "bundle_dirs":
+            if not isinstance(value, list) or not all(
+                    isinstance(x, str) and x.strip() for x in value):
+                problems.append("bundle_dirs must be a list of non-empty paths")
+                continue
+        elif key == "compose_cache":
+            if not isinstance(value, bool):
+                problems.append("compose_cache must be true or false")
+                continue
         elif key == "command_timeout":
             if not isinstance(value, int) or isinstance(value, bool) \
                     or not (10 <= value <= 86400):
@@ -662,6 +727,7 @@ def apply_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Apply validated config to the module globals used by discovery."""
     global SERVICES_DIRS, DATA_DIRS, STD_DATA_ROOT, CADDY_ROOT_DEFAULT
     global COMMAND_TIMEOUT, LOG_LINES, TUI_THEME, DRY_RUN_DEFAULT, AUDIT_ENABLED
+    global LOG_HEIGHT, BUNDLE_DIRS, COMPOSE_CACHE_ENABLED
     cfg = {**copy.deepcopy(CONFIG_DEFAULTS), **(cfg or {})}
     SERVICES_DIRS = list(cfg.get("services_dirs") or DEFAULT_SERVICES_DIRS)
     STD_DATA_ROOT = cfg.get("data_root") or DEFAULT_STD_DATA_ROOT
@@ -675,6 +741,12 @@ def apply_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         LOG_LINES = int(cfg.get("log_lines") or 5000)
     except (TypeError, ValueError):
         LOG_LINES = 5000
+    try:
+        LOG_HEIGHT = int(cfg.get("log_height") or LOG_HEIGHT_DEFAULT)
+    except (TypeError, ValueError):
+        LOG_HEIGHT = LOG_HEIGHT_DEFAULT
+    BUNDLE_DIRS = [os.path.expanduser(x) for x in (cfg.get("bundle_dirs") or [])]
+    COMPOSE_CACHE_ENABLED = bool(cfg.get("compose_cache", True)) and CACHE_ENABLED
     TUI_THEME = cfg.get("theme") or "textual-dark"
     DRY_RUN_DEFAULT = bool(cfg.get("dry_run_default", True))
     AUDIT_ENABLED = bool(cfg.get("audit_log", True))
@@ -793,6 +865,49 @@ def prompt_input(prompt: str, default: str = "") -> str:
     except EOFError:
         return default
 
+
+def interactive_choice(title: str, explain: str,
+                       options: List[Tuple[str, str, str]],
+                       default_key: Optional[str] = None,
+                       notes: Tuple[str, ...] = ()) -> Optional[str]:
+    """Ask a plain-language question with numbered choices.
+
+    Returns the chosen option key, or None when there is no interactive
+    terminal (callers must then refuse safely instead of guessing).
+    """
+    if not is_tty() or not options:
+        return None
+    keys = [o[0] for o in options]
+    if default_key not in keys:
+        default_key = keys[0]
+    default_no = keys.index(default_key) + 1
+    print()
+    print(f"{C.B}{title}{C.R}")
+    for line in str(explain).splitlines():
+        print(f"  {line}")
+    for n in notes:
+        print(f"  {C.DIM}{n}{C.R}")
+    print()
+    print("  Choose what to do:")
+    for i, (key, label, detail) in enumerate(options, 1):
+        mark = f" {C.GRN}(recommended){C.R}" if key == default_key else ""
+        print(f"   [{i}] {label}{mark}")
+        if detail:
+            for ln in str(detail).splitlines():
+                print(f"       {C.DIM}{ln}{C.R}")
+    while True:
+        try:
+            ans = input(f"  type a number 1-{len(options)} "
+                        f"(Enter = {default_no}): ").strip()
+        except EOFError:
+            print()
+            return None
+        if not ans:
+            return default_key
+        if ans.isdigit() and 1 <= int(ans) <= len(options):
+            return options[int(ans) - 1][0]
+        print(f"  {C.YEL}please type a number between 1 and {len(options)}{C.R}")
+
 def expand_roots(roots):
     import glob as _g
     out = []
@@ -814,6 +929,95 @@ def human_size(n):
             return f"{n:.1f}{unit}"
         n /= 1024.0
     return f"{n:.1f}P"
+
+
+def is_plumbing_bind(host: str, dest: str = "") -> bool:
+    """System/container plumbing that must never be moved or bundled."""
+    if not host:
+        return True
+    h = os.path.normpath(host)
+    for prefix in SPECIAL_BIND_PREFIXES:
+        if h == prefix.rstrip("/") or h.startswith(prefix):
+            return True
+    if h.endswith(SPECIAL_BIND_SUFFIXES):
+        return True
+    if (dest or "").endswith(SPECIAL_BIND_SUFFIXES):
+        return True
+    return False
+
+
+def is_special_bind(host: str, dest: str = "", rw: bool = True) -> bool:
+    """True when this bind mount is plumbing/config, not application data.
+
+    Plumbing: the docker socket, TLS certs, /etc/hosts, read-only config dirs,
+    single-file mounts, other system paths. Moving/copying these is wrong and
+    used to make `fix` offer to "fix" /var/run/docker.sock.
+    """
+    if not host:
+        return True
+    if not rw:
+        return True
+    if is_plumbing_bind(host, dest):
+        return True
+    try:
+        if os.path.exists(host) and not os.path.isdir(host):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def is_data_bind(host: str, dest: str = "", rw: bool = True) -> bool:
+    return not is_special_bind(host, dest, rw)
+
+
+_DAEMON_LOG_CACHE: Optional[Dict[str, Any]] = None
+
+
+def daemon_log_defaults(refresh: bool = False) -> Dict[str, Any]:
+    """Effective daemon-wide logging defaults from daemon.json (best effort).
+
+    `docker inspect` shows the per-container request, not daemon defaults, so
+    a host with rotation configured in daemon.json otherwise produces a false
+    LOG_NO_ROTATE warning for every container.
+    """
+    global _DAEMON_LOG_CACHE
+    if _DAEMON_LOG_CACHE is not None and not refresh:
+        return _DAEMON_LOG_CACHE
+    out: Dict[str, Any] = {"found": False, "path": "", "driver": "",
+                           "max_size": False, "rotates": False, "error": ""}
+    candidates = []
+    override = os.environ.get("INVENTORY_DAEMON_CONFIG")
+    if override:
+        candidates.append(override)
+    candidates += DAEMON_CONFIG_CANDIDATES
+    for cand in candidates:
+        path = os.path.expanduser(cand)
+        if not os.path.isfile(path):
+            continue
+        out["path"] = path
+        try:
+            data = json.loads(read_text_file(path) or "{}")
+        except (OSError, json.JSONDecodeError) as e:
+            out["error"] = str(e)
+            continue
+        if not isinstance(data, dict):
+            out["error"] = "daemon.json is not a JSON object"
+            continue
+        out["found"] = True
+        out["driver"] = str(data.get("log-driver") or data.get("log_driver") or "")
+        opts = data.get("log-opts") or data.get("log_opts") or {}
+        if isinstance(opts, dict):
+            out["max_size"] = bool(opts.get("max-size") or opts.get("max_size"))
+        break
+    driver = out["driver"]
+    out["rotates"] = bool(
+        driver in ROTATING_LOG_DRIVERS
+        or out["max_size"]
+        or (driver == "json-file" and out["max_size"])
+    )
+    _DAEMON_LOG_CACHE = out
+    return out
 
 def du_size(path):
     try:
@@ -843,6 +1047,7 @@ class ContainerInfo:
     ports: List[str] = field(default_factory=list)
     networks: List[str] = field(default_factory=list)
     bind_mounts: List[Tuple[str, str]] = field(default_factory=list)  # (host, container)
+    bind_rw: Dict[str, bool] = field(default_factory=dict)  # host -> writable
     named_volumes: List[Tuple[str, str]] = field(default_factory=list)  # (volname, container)
     labels: Dict[str, str] = field(default_factory=dict)
     is_db: bool = False
@@ -870,7 +1075,8 @@ class AppInfo:
     domains: List[str] = field(default_factory=list)
     caddy_site_files: List[str] = field(default_factory=list)
     caddy_inline: bool = False
-    data_paths: List[str] = field(default_factory=list)  # host dirs
+    data_paths: List[str] = field(default_factory=list)  # host dirs (real app data)
+    data_owners: Dict[str, List[str]] = field(default_factory=dict)  # host dir -> containers
     flags: List[str] = field(default_factory=list)
     state: str = "UNKNOWN"
     compose_services: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -1132,6 +1338,7 @@ def inspect_containers(raw: Optional[List[Dict[str, Any]]] = None) -> List[Conta
             else:
                 ports.append(p_)
         binds = []
+        volumes_rw: Dict[str, bool] = {}
         vols = []
         for m in (d.get("Mounts", []) or []):
             t = m.get("Type")
@@ -1139,6 +1346,7 @@ def inspect_containers(raw: Optional[List[Dict[str, Any]]] = None) -> List[Conta
             dst = m.get("Destination", "")
             if t == "bind":
                 binds.append((src, dst))
+                volumes_rw[src] = bool(m.get("RW", True))
             elif t == "volume":
                 vols.append((m.get("Name", ""), dst))
         engine = detect_db_engine(image, svc)
@@ -1148,7 +1356,8 @@ def inspect_containers(raw: Optional[List[Dict[str, Any]]] = None) -> List[Conta
         ci = ContainerInfo(
             name=name, service=svc, image=image, state=state,
             status_text=status_text, ports=ports, networks=nets,
-            bind_mounts=binds, named_volumes=vols, labels=labels,
+            bind_mounts=binds, bind_rw=volumes_rw,
+            named_volumes=vols, labels=labels,
             is_db=engine is not None, db_engine=engine,
             started=(st.get("StartedAt") or ""),
             finished=(st.get("FinishedAt") or ""),
@@ -1181,17 +1390,136 @@ def find_compose_files(roots: List[str]) -> List[str]:
             if depth >= MAX_DEPTH:
                 dirnames[:] = []
                 continue
-            # Skip hidden
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            # Skip hidden and dependency/venv noise (never holds a compose file)
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")
+                           and d not in ("node_modules", "__pycache__",
+                                         "site-packages", "venv", ".venv")]
             for fn in COMPOSE_NAMES:
                 if fn in filenames:
                     found.append(os.path.join(dirpath, fn))
                     break
     return found
 
+COMPOSE_VERSION = ""
+_COMPOSE_NORM_MEM: Dict[str, Dict[str, Any]] = {}
+_COMPOSE_NORM_LOCK = threading.Lock()
+COMPOSE_CACHE_MAX_FILES = 400
+
+
+def _compose_cache_key(compose_file: str) -> Optional[str]:
+    """Stable key for an unchanged compose input, or None when caching is unsafe."""
+    if not COMPOSE_CACHE_ENABLED:
+        return None
+    try:
+        st = os.stat(compose_file)
+    except OSError:
+        return None                              # absent: never cache the error
+    try:
+        text = read_text_file(compose_file)
+    except OSError:
+        return None
+    # include/extends pull in other files we cannot fingerprint cheaply, and
+    # env_file adds inputs the mtime cannot see. Just do not cache those.
+    if re.search(r"^\s*-?\s*(include|extends)\s*:", text, re.M):
+        return None
+    if "env_file" in text:
+        return None
+    workdir = os.path.dirname(os.path.abspath(compose_file)) or "."
+    parts = [f"compose-cache-v{COMPOSE_CACHE_VERSION}",
+             os.path.abspath(compose_file), COMPOSE_VERSION,
+             str(st.st_mtime_ns), str(st.st_size)]
+    env_path = os.path.join(workdir, ".env")
+    try:
+        est = os.stat(env_path)
+        parts += [str(est.st_mtime_ns), str(est.st_size)]
+    except OSError:
+        parts.append("-")
+    # Interpolation also reads the caller's environment; include only the
+    # variables this file actually references (bounded, so unrelated env
+    # changes do not bust the cache).
+    for var in sorted(set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", text)))[:80]:
+        parts.append(f"{var}={os.environ.get(var, '')}")
+    return hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest()
+
+
+def _compose_cache_file(key: str) -> str:
+    return os.path.join(COMPOSE_CACHE_DIR, key + ".json")
+
+
+def _prune_compose_cache() -> None:
+    try:
+        names = [n for n in os.listdir(COMPOSE_CACHE_DIR) if n.endswith(".json")]
+    except OSError:
+        return
+    if len(names) <= COMPOSE_CACHE_MAX_FILES:
+        return
+    paths = []
+    for n in names:
+        p = os.path.join(COMPOSE_CACHE_DIR, n)
+        try:
+            paths.append((os.path.getmtime(p), p))
+        except OSError:
+            pass
+    for _mtime, p in sorted(paths)[:max(1, len(paths) - COMPOSE_CACHE_MAX_FILES + 50)]:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def _compose_cache_read(compose_file: str) -> Optional[Dict[str, Any]]:
+    key = _compose_cache_key(compose_file)
+    if not key:
+        return None
+    with _COMPOSE_NORM_LOCK:
+        hit = _COMPOSE_NORM_MEM.get(key)
+    if hit is not None:
+        return hit
+    try:
+        data = json.loads(read_text_file(_compose_cache_file(key)) or "{}")
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("key") != key:
+        return None
+    norm = data.get("norm")
+    if not isinstance(norm, dict):
+        return None
+    with _COMPOSE_NORM_LOCK:
+        _COMPOSE_NORM_MEM[key] = norm
+    return norm
+
+
+def _compose_cache_write(compose_file: str, norm: Dict[str, Any]) -> None:
+    key = _compose_cache_key(compose_file)
+    if not key:
+        return
+    with _COMPOSE_NORM_LOCK:
+        _COMPOSE_NORM_MEM[key] = norm
+    try:
+        os.makedirs(COMPOSE_CACHE_DIR, mode=0o700, exist_ok=True)
+        target = _compose_cache_file(key)
+        tmp = target + f".{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"key": key, "norm": norm,
+                       "at": time.strftime("%Y-%m-%dT%H:%M:%S")}, f)
+        os.replace(tmp, target)
+        _prune_compose_cache()
+    except OSError:
+        # a cache is an optimization; never fail the command for it
+        pass
+
+
 def normalize_compose(compose_file: str) -> Tuple[Optional[Dict[str, Any]],
                                                  Optional[Dict[str, Any]]]:
-    """(normalized config, error dict). The error keeps docker's own words."""
+    """(normalized config, error dict). The error keeps docker's own words.
+
+    Successful results are cached (in memory + on disk) keyed on the compose
+    file, its .env and the compose plugin version, so an unchanged app costs
+    zero subprocesses on the next refresh.
+    """
+    cached = _compose_cache_read(compose_file)
+    if cached is not None:
+        return cached, None
     workdir = os.path.dirname(compose_file)
     p = compose("-f", compose_file, "config", "--format", "json", cwd=workdir)
     if p.returncode != 0:
@@ -1214,6 +1542,7 @@ def normalize_compose(compose_file: str) -> Tuple[Optional[Dict[str, Any]],
     if not isinstance(norm, dict):
         return None, {"command": "", "cwd": workdir, "exit": 0, "stdout": "",
                       "stderr": "compose config is not a JSON object"}
+    _compose_cache_write(compose_file, norm)
     return norm, None
 
 
@@ -1555,6 +1884,7 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
         "resolved_upstreams": {},
         "compose_files": compose_files,
         "services_roots": services_roots,
+        "daemon_log": daemon_log_defaults(),
     })
 
     # Map upstream host -> domain(s) and source file
@@ -1616,10 +1946,28 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
             apps[key] = app
         app.containers.append(ci)
 
-    # Normalize compose per app + derive services/networks
+    # Normalize compose per app (parallel: `docker compose config` is the
+    # single most expensive read-only call; unchanged apps hit a cache).
+    norm_targets = [a for a in apps.values()
+                    if a.compose_file and os.path.isfile(a.compose_file)]
+    norm_results: Dict[str, Tuple[Optional[Dict[str, Any]],
+                                  Optional[Dict[str, Any]]]] = {}
+    if len(norm_targets) > 1:
+        workers = min(8, len(norm_targets))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for target_app, res in zip(
+                    norm_targets,
+                    ex.map(lambda x: normalize_compose(x.compose_file or ""),
+                           norm_targets)):
+                norm_results[target_app.name] = res
+    else:
+        for target_app in norm_targets:
+            norm_results[target_app.name] = normalize_compose(
+                target_app.compose_file or "")
+
     for app in apps.values():
-        if app.compose_file and os.path.isfile(app.compose_file):
-            norm, cerr = normalize_compose(app.compose_file)
+        if app.name in norm_results:
+            norm, cerr = norm_results[app.name]
             if cerr:
                 app.compose_error = cerr
                 app.add_flag("BROKEN")
@@ -1660,12 +2008,16 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
         # data paths + DB/volume drift
         for ci in app.containers:
             for host, _dst in ci.bind_mounts:
-                if host.startswith(("/etc/", "/dev/", "/proc/")):
-                    continue
+                if not is_data_bind(host, _dst, ci.bind_rw.get(host, True)):
+                    continue  # sockets, /etc, read-only config, files: not data
                 if host and host not in app.data_paths:
                     app.data_paths.append(host)
                     if not host.startswith(STD_DATA_ROOT + os.sep) and host != STD_DATA_ROOT:
                         app.add_flag("DATA_OUTSIDE_DOCKDATA")
+                if host:
+                    owners = app.data_owners.setdefault(host, [])
+                    if ci.name not in owners:
+                        owners.append(ci.name)
             for vol, _dst in ci.named_volumes:
                 app.add_flag(f"NAMED_VOLUME:{ci.name}:{vol}")
             if ci.is_db and ci.db_engine == "sqlite":
@@ -1776,6 +2128,8 @@ def run_checks(apps: List[AppInfo], ctx: Dict[str, Any]) -> List[Issue]:
     net_driver = {n.name: n.driver for n in net_infos}
     by_app = {a.name: a for a in apps}
     ctr_index: Dict[str, ContainerInfo] = {ci.name: ci for a in apps for ci in a.containers}
+    daemon_log = ctx.get("daemon_log") or {"rotates": False, "found": False,
+                                           "driver": ""}
 
     # --- networks: compose-declared external networks, inspect-first ---
     available = ", ".join(sorted(docker_nets)) or "(none)"
@@ -1917,6 +2271,7 @@ def run_checks(apps: List[AppInfo], ctx: Dict[str, Any]) -> List[Issue]:
                     detail="container networks: " + "; ".join(
                         f"{ci.name}={','.join(ci.networks) or '-'}"
                         for ci in a.containers))
+        log_offenders: List[str] = []
         for ci in running:
             for hp in _host_ports(ci):
                 if hp in host_port_owner and host_port_owner[hp] != ci.name:
@@ -1936,9 +2291,9 @@ def run_checks(apps: List[AppInfo], ctx: Dict[str, Any]) -> List[Issue]:
                     f"{ci.name} has no restart policy — will not come back after reboot",
                     "add restart: unless-stopped")
             if ci.log_driver == "json-file" and "max-size" not in (ci.log_opts or {}):
-                add("warn", "LOG_NO_ROTATE", a.name,
-                    f"{ci.name} logs to json-file without max-size — can fill the disk",
-                    "add logging.options.max-size: 10m")
+                # Daemon-wide rotation makes a per-container warning wrong.
+                if not daemon_log.get("rotates"):
+                    log_offenders.append(ci.name)
             tag = ci.image.rsplit("/", 1)[-1]
             if "@sha256" not in ci.image and (":" not in tag or tag.endswith(":latest")):
                 add("warn", "IMAGE_LATEST", a.name,
@@ -1948,6 +2303,20 @@ def run_checks(apps: List[AppInfo], ctx: Dict[str, Any]) -> List[Issue]:
                 add("warn", "NAMED_VOLUME", a.name,
                     f"{ci.name} stores data in volume '{v}'",
                     f"{PROG} migrate-vol {a.name}/{ci.name}")
+
+        if log_offenders:
+            where = (f"the daemon default ({daemon_log.get('driver') or 'json-file'}) "
+                     f"has no max-size") if daemon_log.get("found") else \
+                    "no daemon-wide rotation was found"
+            add("warn", "LOG_NO_ROTATE", a.name,
+                f"{len(log_offenders)} container(s) log via json-file without "
+                f"rotation — can fill the disk",
+                "set it once: daemon.json {\"log-driver\":\"json-file\","
+                "\"log-opts\":{\"max-size\":\"10m\",\"max-file\":\"3\"}} "
+                "(restart docker), or add logging.options.max-size per service",
+                detail=f"containers: {', '.join(log_offenders)}\n"
+                       f"daemon default: {where}\n"
+                       f"daemon config: {daemon_log.get('path') or '(not found)'}")
 
         if running and not a.domains and any(_host_ports(ci) for ci in running):
             add("warn", "NO_SITE", a.name,
@@ -2469,8 +2838,28 @@ def _volume_sizes_from_system_df() -> Dict[str, int]:
     return out
 
 
-def volume_size(volname: str, allow_pull: bool = False) -> int:
-    """Bytes used, or -1 when unknown. A read-only view must not pull images."""
+_VOL_SIZE_EXACT: Dict[str, int] = {}
+
+
+def volume_size(volname: str, allow_pull: bool = False,
+                exact: Optional[bool] = None) -> int:
+    """Bytes used, or -1 when unknown.
+
+    Cheap by default: one `docker system df -v` for every volume, no per-volume
+    `docker volume inspect` and no host `du` walk. `exact=True` (implied by
+    `allow_pull=True`) asks docker's mountpoint and walks it — only where a
+    real number is required (migrate free-space check, export payload size).
+    """
+    if exact is None:
+        exact = bool(allow_pull)
+    if volname in _VOL_SIZE_EXACT:
+        return _VOL_SIZE_EXACT[volname]
+    df = _volume_sizes_from_system_df()
+    if volname in df and df[volname] >= 0:
+        _VOL_SIZE_EXACT[volname] = df[volname]
+        return df[volname]
+    if not exact:
+        return -1
     try:
         p = docker("volume", "inspect", volname, "--format", "{{.Mountpoint}}")
         if p.returncode == 0:
@@ -2478,17 +2867,17 @@ def volume_size(volname: str, allow_pull: bool = False) -> int:
             if mp and os.path.isdir(mp):
                 n = du_size(mp)
                 if n:
+                    _VOL_SIZE_EXACT[volname] = n
                     return n
     except ToolError:
         pass
-    df = _volume_sizes_from_system_df()
-    if volname in df and df[volname] >= 0:
-        return df[volname]
     if allow_pull and ensure_alpine():
         p = docker("run", "--rm", "-v", f"{volname}:/v:ro", ALPINE_IMAGE,
                    "du", "-sk", "/v")
         try:
-            return int((p.stdout or "0").split()[0]) * 1024
+            n = int((p.stdout or "0").split()[0]) * 1024
+            _VOL_SIZE_EXACT[volname] = n
+            return n
         except (ValueError, IndexError):
             return -1
     return -1
@@ -2511,6 +2900,34 @@ def _print_issue(i: "Issue", indent: str = "    "):
             print(f"{indent}     {C.DIM}{dl}{C.R}")
 
 
+ISSUE_EXPLAIN: Dict[str, str] = {
+    "DANGLING_UPSTREAM": "Caddy sends traffic to a name that no container or compose service answers — visitors get 502.",
+    "UPSTREAM_NOT_ON_CADDY_NET": "Caddy and the app are on different Docker networks, so Caddy cannot reach it.",
+    "CADDY_NOT_ON_NET": "The Caddy container is not attached to the shared network the rest of the apps use.",
+    "NET_MISSING": "A network the compose/caddy setup expects does not exist on this host yet.",
+    "EXT_NET_MISSING": "Compose declares an external (already-managed) network that is absent.",
+    "APP_NOT_ON_CADDY_NET": "The app declares the shared network but its running containers are attached elsewhere.",
+    "COMPOSE_INVALID": "docker compose config rejects this file; the app cannot start until the YAML/env problem is fixed.",
+    "CADDY_NOT_FOUND": "No Caddyfile was found, so domain checks are skipped (Caddy may not be installed here).",
+    "PORT_CONFLICT": "Two containers publish the same host port; the second one cannot start properly.",
+    "UNHEALTHY": "Docker's health check for the container is failing — it is running but not ready.",
+    "RESTART_LOOP": "The container keeps restarting, usually because of a bad config, missing data or a crashed process.",
+    "LOW_DISK": "The data filesystem is nearly full; writes will start failing.",
+    "CADDY_DATA_VOLATILE": "Caddy stores TLS certificates in the container filesystem; recreating it loses them.",
+    "PORT_MISMATCH": "Caddy proxies a port the container does not seem to listen on.",
+    "DUP_DOMAIN": "The same domain is declared twice; Caddy may pick the wrong site block.",
+    "NO_SITE": "The app publishes a port but no Caddy site points a domain at it.",
+    "NO_CONTAINER_NAME": "Caddy targets a fixed container name, but compose only creates a generated one.",
+    "NO_RESTART_POLICY": "The container will not come back after a reboot or daemon restart.",
+    "LOG_NO_ROTATE": "Logs grow forever and can eventually fill the disk; set max-size once (daemon or compose).",
+    "IMAGE_LATEST": "An unpinned tag means a restart can silently pull a different version.",
+    "NAMED_VOLUME": "Data lives inside a Docker volume, which is harder to back up/move than a normal folder.",
+    "NO_DOMAIN": "The app is running but no domain is configured for it.",
+    "NO_COMPOSE": "No compose file exists for this app; the tool cannot manage it safely.",
+    "BROKEN": "The compose file is invalid (see COMPOSE_INVALID for the exact docker error).",
+}
+
+
 def cmd_doctor(args, ctx, apps):
     target = [a for a in apps if a.name == args.app] if args.app else apps
     if args.app and not target:
@@ -2523,6 +2940,11 @@ def cmd_doctor(args, ctx, apps):
     print(f"  docker : {health.get('server') or '(unknown)'}"
           f"   compose: {health.get('compose') or '(not found)'}")
     print(f"  caddy  : {ctx.get('caddyfile') or '(not found)'}")
+    daemon_log = ctx.get("daemon_log") or daemon_log_defaults()
+    if daemon_log.get("path"):
+        print(f"  logs   : daemon default '{daemon_log.get('driver') or 'json-file'}'"
+              + (" with rotation" if daemon_log.get("rotates") else " without rotation")
+              + f"  ({daemon_log['path']})")
     if not ctx.get("caddyfile") and ctx.get("caddy_searched"):
         print(f"  looked : {'; '.join(ctx['caddy_searched'][:8])}")
     print(f"  nets   : {', '.join(ctx.get('docker_nets') or []) or '(none)'}")
@@ -2583,6 +3005,14 @@ def cmd_doctor(args, ctx, apps):
         for i in host:
             _print_issue(i, indent="    ")
         print()
+    if getattr(args, "explain", False):
+        seen = sorted({i.code for i in issues})
+        if seen:
+            print(f"{C.B}== what these issue codes mean =={C.R}")
+            for code in seen:
+                print(f"  {C.B}{code}{C.R}")
+                print(f"    {ISSUE_EXPLAIN.get(code, 'no explanation recorded')}")
+            print()
     if getattr(args, "strict", False) and any(i.sev == "err" for i in issues):
         return 1
     return 0
@@ -3182,61 +3612,96 @@ def cmd_migrate_vol(args, ctx, apps):
 
     engine = ci.db_engine or ""
     verify_mode = getattr(args, "verify", "hash") or "hash"
-    base = args.data_target or os.path.join(STD_DATA_ROOT, app.name, ci.name)
+    base = os.path.abspath(args.data_target or
+                           os.path.join(STD_DATA_ROOT, app.name, ci.name))
 
-    plan = []
-    for volname, target_inside in vols:
-        target = base if len(vols) == 1 else os.path.join(
-            base, target_inside.strip("/").replace("/", "_") or "data")
-        plan.append((volname, target_inside, target))
+    def _plan_for(base_path: str) -> List[Tuple[str, str, str]]:
+        out: List[Tuple[str, str, str]] = []
+        for volname, target_inside in vols:
+            target = base_path if len(vols) == 1 else os.path.join(
+                base_path, target_inside.strip("/").replace("/", "_") or "data")
+            out.append((volname, target_inside, target))
+        return out
 
-    # ---- preflight: nothing is touched until every check passed ----
-    problems = []
-    sizes: Dict[str, int] = {}
-    for volname, target_inside, target in plan:
-        users = volume_users(apps, volname)
-        others = [u for u in users if u != f"{app.name}/{ci.name}"]
-        size = volume_size(volname, allow_pull=True)
-        sizes[volname] = size
-        if others:
-            problems.append(f"{volname}: also used by {', '.join(others)} — refusing")
-        if os.path.isdir(target):
-            entries = os.listdir(target)
-            if entries:
-                problems.append(
-                    f"{target}: not empty ({len(entries)} entr(y/ies): "
-                    f"{', '.join(entries[:5])}) — refusing (never merge data)")
-        parent = os.path.dirname(target) or "/"
-        anc = parent
-        while anc and not os.path.isdir(anc):
-            anc = os.path.dirname(anc)
-        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-        if anc and not os.access(anc, os.W_OK) and not is_root:
-            problems.append(f"{anc}: not writable by this user")
-        free = free_space(target)
-        if size > 0 and free and free < size * 1.15:
-            problems.append(f"{volname}: needs {human_size(int(size * 1.15))}, "
-                            f"only {human_size(free)} free on {target}")
-        if verify_mode == "hash" and volume_fingerprint(volname, "hash") is None:
-            problems.append(
-                f"{volname}: cannot read the volume to verify it "
-                f"(helper image {ALPINE_IMAGE} unavailable?)")
+    def _preflight(plan_local: List[Tuple[str, str, str]]
+                   ) -> Tuple[List[str], Dict[str, int]]:
+        problems_local: List[str] = []
+        sizes_local: Dict[str, int] = {}
+        for volname, _target_inside, target in plan_local:
+            users = volume_users(apps, volname)
+            others = [u for u in users if u != f"{app.name}/{ci.name}"]
+            size = volume_size(volname, allow_pull=True)
+            sizes_local[volname] = size
+            if others:
+                problems_local.append(
+                    f"{volname}: also used by {', '.join(others)} — refusing")
+            if os.path.isdir(target):
+                entries = os.listdir(target)
+                if entries:
+                    problems_local.append(
+                        f"{target}: not empty ({len(entries)} entr(y/ies): "
+                        f"{', '.join(entries[:5])}) — refusing (never merge data)")
+            parent = os.path.dirname(target) or "/"
+            anc = parent
+            while anc and not os.path.isdir(anc):
+                anc = os.path.dirname(anc)
+            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+            if anc and not os.access(anc, os.W_OK) and not is_root:
+                problems_local.append(f"{anc}: not writable by this user")
+            free = free_space(target)
+            if size > 0 and free and free < size * 1.15:
+                problems_local.append(
+                    f"{volname}: needs {human_size(int(size * 1.15))}, "
+                    f"only {human_size(free)} free on {target}")
+            if verify_mode == "hash" and volume_fingerprint(volname, "hash") is None:
+                problems_local.append(
+                    f"{volname}: cannot read the volume to verify it "
+                    f"(helper image {ALPINE_IMAGE} unavailable?)")
+        return problems_local, sizes_local
 
-    for volname, target_inside, target in plan:
-        print(f"  {C.B}{volname}{C.R}  {size_str(sizes.get(volname, -1))}  "
-              f"{target_inside} → {target}")
-    if problems:
-        report_problem(
-            "preflight failed — nothing was changed",
-            fields=[("app", f"{app.name}/{ci.name}"),
-                    ("compose", compose_file),
-                    ("volume(s)", ", ".join(v for v, _t, _d in plan))],
-            cause="one or more safety preconditions are not met",
-            notes=problems,
-            fixes=[f"{PROG} list --volumes --app={shq(app.name)}",
-                   f"docker volume inspect {plan[0][0]}",
-                   f"df -h {shq(plan[0][2])}"])
-        return 1
+    while True:
+        plan = _plan_for(base)
+        problems, sizes = _preflight(plan)
+        for volname, target_inside, target in plan:
+            print(f"  {C.B}{volname}{C.R}  {size_str(sizes.get(volname, -1))}  "
+                  f"{target_inside} → {target}")
+        if not problems:
+            break
+        if args.dry_run or not is_tty():
+            report_problem(
+                "preflight failed — nothing was changed",
+                fields=[("app", f"{app.name}/{ci.name}"),
+                        ("compose", compose_file),
+                        ("volume(s)", ", ".join(v for v, _t, _d in plan))],
+                cause="one or more safety preconditions are not met",
+                notes=problems,
+                fixes=[f"{PROG} list --volumes --app={shq(app.name)}",
+                       f"docker volume inspect {plan[0][0]}",
+                       f"df -h {shq(plan[0][2])}"])
+            return 1
+        print()
+        print(f"{C.B}I cannot start the migration yet — nothing was changed{C.R}")
+        print("  What happened: these safety checks are not satisfied:")
+        for p in problems:
+            print(f"   - {p}")
+        print()
+        print("  If the problem is a shared volume or an unreadable volume, a")
+        print("  different folder will not help — choose stop.")
+        choice = interactive_choice(
+            "How do you want to continue?",
+            "No data has been copied or changed.",
+            [("newbase", "copy the data into a different folder",
+              "you choose the folder; all safety checks run again"),
+             ("abort", "stop here and change nothing", "")],
+            default_key="newbase")
+        if choice != "newbase":
+            print(f"{C.DIM}aborted: nothing was changed{C.R}")
+            return 0
+        ans = prompt_input(f"  New folder for the bind data [{base}]: ").strip()
+        if not ans:
+            print(f"{C.DIM}aborted: nothing was changed{C.R}")
+            return 0
+        base = os.path.abspath(os.path.expanduser(ans))
     if args.dry_run:
         print(f"{C.DIM}DRY RUN: would stop {ci.service}, copy {len(plan)} volume(s), "
               f"verify ({verify_mode}), rewrite {compose_file}, restart, probe.{C.R}")
@@ -4007,7 +4472,8 @@ def move_dir(src: str, dst: str, use_tar: bool):
     else:
         shutil.move(src, dst)
 
-def rewrite_paths(app: AppInfo, replacements: Dict[str, str], yes: bool, dry_run: bool) -> bool:
+def rewrite_paths(app: AppInfo, replacements: Dict[str, str], yes: bool, dry_run: bool,
+                  applied_out: Optional[List[Tuple[str, Optional[str]]]] = None) -> bool:
     """Rewrite string replacements in compose, .env, and caddy site files."""
     targets = []
     if app.compose_file:
@@ -4038,6 +4504,8 @@ def rewrite_paths(app: AppInfo, replacements: Dict[str, str], yes: bool, dry_run
                 ok = False
                 break
             applied.append((t, bak))
+    if applied_out is not None:
+        applied_out.extend(applied)
     if not ok:
         for t, bak in reversed(applied):
             if bak:
@@ -4047,6 +4515,310 @@ def rewrite_paths(app: AppInfo, replacements: Dict[str, str], yes: bool, dry_run
                 except ToolError as e:
                     eprint(f"{C.RED}{e.title}: {t}{C.R}")
     return ok
+
+# --- data-move planning / rewrite helpers -----------------------------------
+_SHORT_SRC_RE = re.compile(r'^(\s*-\s*)(["\']?)([^\s:][^:]*?)\2\s*:(\s*.+)?$')
+_LONG_SRC_RE = re.compile(r'^(\s+source:\s*)(["\']?)(\S+?)\2\s*$')
+
+
+def _read_env_values(path: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    try:
+        text = read_text_file(path)
+    except OSError:
+        return out
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k or ""):
+            out[k] = v
+    return out
+
+
+def _resolve_compose_token(token: str, root: str,
+                           env: Dict[str, str]) -> Tuple[Optional[str], Optional[str]]:
+    """(absolute path, env var name) for a compose volume source token."""
+    t = (token or "").strip().strip('"').strip("'")
+    if not t:
+        return None, None
+    var = None
+    m = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-[^}]*)?\}", t) or \
+        re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", t)
+    if m:
+        var = m.group(1)
+        val = env.get(var)
+        if val is None:
+            return None, var
+        t = val
+    if t.startswith("~"):
+        t = os.path.expanduser(t)
+    if not os.path.isabs(t):
+        t = os.path.join(root, t)
+    return os.path.normpath(t), var
+
+
+def _iter_compose_sources(lines: List[str]):
+    """Yield (index, newline, prefix, token, suffix, long_syntax) for sources."""
+    for i, raw in enumerate(lines):
+        nl = "\n" if raw.endswith("\n") else ""
+        ln = raw[:-1] if nl else raw
+        m = _SHORT_SRC_RE.match(ln)
+        if m:
+            yield i, nl, m.group(1), m.group(3), m.group(4) or "", False
+            continue
+        m = _LONG_SRC_RE.match(ln)
+        if m:
+            yield i, nl, m.group(1), m.group(3), "", True
+
+
+def plan_data_moves(app: AppInfo, paths: List[str], dst_data: str,
+                    container_subdirs: bool = False
+                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """Return (moves, problems, skipped) for host data -> dst_data. Pure."""
+    base = os.path.abspath(dst_data)
+    moves: List[Dict[str, Any]] = []
+    problems: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    for src in paths:
+        if not os.path.isdir(src):
+            skipped.append(src)
+            continue
+        owners = list(app.data_owners.get(src) or [])
+        name = os.path.basename(src.rstrip("/")) or "data"
+        sub = owners[0] if (container_subdirs and len(owners) == 1) else ""
+        dst = os.path.join(base, sub, name) if sub else os.path.join(base, name)
+        moves.append({"src": os.path.abspath(src), "dst": dst, "name": name,
+                      "owners": owners})
+    by_dst: Dict[str, List[Dict[str, Any]]] = {}
+    for m in moves:
+        by_dst.setdefault(os.path.normpath(m["dst"]), []).append(m)
+    for dst, group in by_dst.items():
+        if len(group) > 1:
+            problems.append({"kind": "collision", "dst": dst,
+                             "sources": [g["src"] for g in group],
+                             "owners": [g["owners"] for g in group]})
+        elif os.path.exists(dst):
+            problems.append({"kind": "exists", "dst": dst, "src": group[0]["src"]})
+        if os.path.abspath(group[0]["src"]) == os.path.abspath(dst):
+            problems.append({"kind": "same", "dst": dst, "src": group[0]["src"]})
+    return moves, problems, skipped
+
+
+def _analyze_move_refs(app: AppInfo, moves: List[Dict[str, Any]],
+                       old_root: str) -> Tuple[Dict[str, List[Dict[str, Any]]],
+                                               List[Dict[str, Any]]]:
+    """Which compose volume sources point at each move's source folder?"""
+    try:
+        text = read_text_file(app.compose_file or "")
+    except OSError:
+        return {}, list(moves)
+    env = _read_env_values(os.path.join(old_root, ".env"))
+    refs: Dict[str, List[Dict[str, Any]]] = {}
+    for _i, _nl, _p, token, _s, _long in _iter_compose_sources(
+            text.splitlines(keepends=True)):
+        resolved, var = _resolve_compose_token(token, old_root, env)
+        if not resolved:
+            continue
+        for m in moves:
+            if os.path.normpath(resolved) == os.path.normpath(m["src"]):
+                refs.setdefault(m["src"], []).append({"token": token, "var": var})
+    unresolved = [m for m in moves if m["src"] not in refs]
+    return refs, unresolved
+
+
+def rewrite_compose_sources(app: AppInfo, moves: List[Dict[str, Any]],
+                            old_root: str, yes: bool, dry_run: bool,
+                            applied_out: Optional[List[Tuple[str, Optional[str]]]] = None
+                            ) -> bool:
+    """Rewrite compose volume sources pointing at moved folders."""
+    compose_file = app.compose_file or ""
+    try:
+        text = read_text_file(compose_file)
+    except OSError as e:
+        report_file_error(compose_file, e, "read the compose file")
+        return False
+    env = _read_env_values(os.path.join(old_root, ".env"))
+    mapping = {os.path.normpath(m["src"]): m["dst"] for m in moves}
+    lines = text.splitlines(keepends=True)
+    for idx, nl, prefix, token, suffix, long_syntax in list(
+            _iter_compose_sources(lines)):
+        resolved, _var = _resolve_compose_token(token, old_root, env)
+        if not resolved:
+            continue
+        dst = mapping.get(os.path.normpath(resolved))
+        if not dst:
+            continue
+        if long_syntax:
+            lines[idx] = f"{prefix}{dst}{nl}"
+        else:
+            lines[idx] = f"{prefix}{dst}:{suffix}{nl}"
+    new_text = "".join(lines)
+    if new_text != text:
+        bak = backup_file(compose_file)
+        if not write_file_confirm(compose_file, new_text, yes, dry_run):
+            if bak and not dry_run:
+                try:
+                    restore_file(compose_file, bak)
+                except ToolError:
+                    pass
+            return False
+        if applied_out is not None and not dry_run:
+            applied_out.append((compose_file, bak))
+    return True
+
+
+def rewrite_env_refs(app: AppInfo, moves: List[Dict[str, Any]],
+                     refs: Dict[str, List[Dict[str, Any]]], old_root: str,
+                     yes: bool, dry_run: bool,
+                     applied_out: Optional[List[Tuple[str, Optional[str]]]] = None,
+                     env_path: Optional[str] = None) -> bool:
+    """Rewrite `.env` values referenced by ${VAR} compose sources."""
+    envf = env_path or os.path.join(old_root, ".env")
+    if not os.path.isfile(envf):
+        return True
+    mapping = {os.path.normpath(m["src"]): m["dst"] for m in moves}
+    try:
+        text = read_text_file(envf)
+    except OSError as e:
+        report_file_error(envf, e, "read .env")
+        return False
+    lines = text.splitlines(keepends=True)
+    changed = False
+    for src, entries in refs.items():
+        dst = mapping.get(os.path.normpath(src))
+        if not dst:
+            continue
+        for ent in entries:
+            var = ent.get("var")
+            if not var:
+                continue
+            for i, raw in enumerate(lines):
+                nl = "\n" if raw.endswith("\n") else ""
+                ln = raw[:-1] if nl else raw
+                m = re.match(r"^(\s*" + re.escape(str(var)) + r"\s*=\s*)(.*)$", ln)
+                if not m:
+                    continue
+                value = m.group(2).strip().strip('"').strip("'")
+                resolved, _v = _resolve_compose_token(value, old_root, {})
+                if resolved and os.path.normpath(resolved) == os.path.normpath(src):
+                    lines[i] = f"{m.group(1)}{dst}{nl}"
+                    changed = True
+    if not changed:
+        return True
+    bak = backup_file(envf)
+    if not write_file_confirm(envf, "".join(lines), yes, dry_run):
+        if bak and not dry_run:
+            try:
+                restore_file(envf, bak)
+            except ToolError:
+                pass
+        return False
+    if applied_out is not None and not dry_run:
+        applied_out.append((envf, bak))
+    return True
+
+
+def _move_texts(app: AppInfo) -> List[str]:
+    texts = []
+    if app.compose_file and os.path.isfile(app.compose_file):
+        try:
+            texts.append(read_text_file(app.compose_file))
+        except OSError:
+            pass
+    if app.service_root:
+        envf = os.path.join(app.service_root, ".env")
+        if os.path.isfile(envf):
+            try:
+                texts.append(read_text_file(envf))
+            except OSError:
+                pass
+    return texts
+
+
+def verify_move_rewrites(app: AppInfo, moves: List[Dict[str, Any]]) -> List[str]:
+    """Problems when compose/.env still point at old paths or lost the new ones."""
+    texts = _move_texts(app)
+    problems = []
+    for m in moves:
+        old, new = m["src"], m["dst"]
+        if any(old in t for t in texts):
+            problems.append(f"{old} is still referenced after the rewrite")
+        if not any(new in t for t in texts):
+            problems.append(f"{new} is not referenced by compose/.env")
+    return problems
+
+
+def _resolve_data_plan(args, app: AppInfo, paths: List[str], dst_data: str
+                       ) -> Tuple[Optional[str], List[Dict[str, Any]], List[str],
+                                  List[Dict[str, Any]], bool]:
+    """Choose a safe destination for each data folder; ask when needed.
+
+    Returns (dst_data, moves, skipped, problems, aborted). A None dst_data
+    means "leave the data where it is".
+    """
+    base = os.path.abspath(dst_data)
+    subdirs = False
+    moves, problems, skipped = plan_data_moves(app, paths, base, subdirs)
+    if not problems:
+        return base, moves, skipped, [], False
+    if all(p["kind"] == "collision" for p in problems) and \
+            all(len(o) == 1 for p in problems for o in p["owners"]):
+        subdirs = True
+        moves, problems, skipped = plan_data_moves(app, paths, base, subdirs)
+        if not problems:
+            print(f"{C.DIM}note: identical folder names — using one folder per "
+                  f"container under {base}{C.R}")
+            return base, moves, skipped, [], False
+    if not is_tty() or getattr(args, "yes", False):
+        return base, moves, skipped, problems, True
+    while True:
+        print()
+        print(f"{C.B}Data folders need a decision before I touch anything{C.R}")
+        print("  I was about to move these host folders, but their new locations")
+        print("  would land on each other or already contain something:")
+        for p in problems:
+            if p["kind"] == "collision":
+                print(f"   - {p['dst']} would receive both:")
+                for s in p["sources"]:
+                    print(f"       {s}")
+            elif p["kind"] == "exists":
+                print(f"   - {p['dst']} already exists (from {p['src']})")
+        choice = interactive_choice(
+            "How should I place the data folders?",
+            "Nothing has been changed yet. Choose 1 unless you know you want "
+            "another layout.\n"
+            "I will never merge two folders into one.",
+            [("subdirs", "put each folder under its container's name",
+              "safe default: <data-root>/<container>/<folder-name>"),
+             ("newbase", "type a different data root folder",
+              "for example /opt/dockdata (the default) or /srv/dockdata"),
+             ("skip", "leave the data folders where they are",
+              "only the app/compose files move; the app keeps using current paths"),
+             ("abort", "stop and change nothing", "")],
+            default_key="subdirs")
+        if choice in (None, "abort"):
+            return base, moves, skipped, problems, True
+        if choice == "subdirs":
+            subdirs = True
+            moves, problems, skipped = plan_data_moves(app, paths, base, subdirs)
+            if not problems:
+                return base, moves, skipped, [], False
+        elif choice == "newbase":
+            ans = prompt_input(f"  New data root folder [{base}]: ").strip()
+            if not ans:
+                continue
+            base = os.path.abspath(os.path.expanduser(ans))
+            subdirs = False
+            moves, problems, skipped = plan_data_moves(app, paths, base, subdirs)
+            if not problems:
+                return base, moves, skipped, [], False
+        elif choice == "skip":
+            return None, [], [], [], False
+
 
 def cmd_move(args, ctx, apps):
     app = next((a for a in apps if a.name == args.app), None)
@@ -4062,25 +4834,14 @@ def cmd_move(args, ctx, apps):
     new_name = args.rename or app.name
     dst_service = os.path.abspath(args.to or os.path.join(STD_SERVICE_ROOT, new_name))
     src_service = os.path.abspath(app.service_root)
-    if app.data_paths:
-        dst_data = os.path.abspath(args.data_to or os.path.join(STD_DATA_ROOT, new_name))
-    else:
-        dst_data = os.path.abspath(args.data_to) if args.data_to else None
     orig_compose = app.compose_file
     compose_name = os.path.basename(orig_compose)
-
-    print(f"app:      {app.name} -> {new_name}")
-    print(f"service:  {src_service} -> {dst_service}")
-    if dst_data:
-        for p in app.data_paths:
-            print(f"data:     {p} -> {dst_data}")
-
     same_service = os.path.abspath(src_service) == dst_service
-    if same_service and not args.rename and not dst_data:
-        print(f"{C.GRN}nothing to do: the app is already at {src_service}{C.R}")
-        return 0
+    renaming = bool(args.rename and args.rename != app.name)
+
     if not same_service:
-        if dst_service.startswith(src_service + os.sep) or src_service.startswith(dst_service + os.sep):
+        if dst_service.startswith(src_service + os.sep) or \
+                src_service.startswith(dst_service + os.sep):
             return report_problem(
                 "refusing to move a directory inside itself",
                 fields=[("from", src_service), ("to", dst_service)],
@@ -4092,27 +4853,101 @@ def cmd_move(args, ctx, apps):
                 cause="the tool never merges two service directories",
                 fixes=[f"ls -la {shq(dst_service)}",
                        f"{PROG} move {app.name} --to=<another path>"])
-    if dst_data and os.path.exists(dst_data) and not os.path.isdir(dst_data):
-        return report_problem(
-            f"data destination exists and is not a directory: {dst_data}",
-            fixes=["choose another --data-to path"])
+
+    # Project-internal data of a moving service travels with the service
+    # directory; only data outside it is re-homed under the data root.
+    external = [p for p in app.data_paths
+                if same_service or not os.path.abspath(p).startswith(src_service + os.sep)]
+    internal = [p for p in app.data_paths if p not in external]
+    dst_data_arg = os.path.abspath(args.data_to or
+                                   os.path.join(STD_DATA_ROOT, new_name))
+
+    moves: List[Dict[str, Any]] = []
+    skipped_data: List[str] = []
+    problems: List[Dict[str, Any]] = []
+    dst_data: Optional[str] = dst_data_arg
+    if external:
+        dst_data, moves, skipped_data, problems, aborted = _resolve_data_plan(
+            args, app, external, dst_data_arg)
+        if aborted:
+            report_problem(
+                "data placement needs a decision — nothing was changed",
+                fields=[("app", app.name), ("data folders", "\n".join(external)),
+                        ("wanted data root", dst_data_arg)],
+                cause="two folders would share a destination, or the destination "
+                      "already exists, and no safe choice could be made "
+                      "non-interactively",
+                fixes=[f"{PROG} move {app.name} --data-to=<a fresh empty folder>",
+                       f"{PROG} list --wide",
+                       "run interactively (no --yes) to choose a layout"],
+                notes=["the tool never merges two folders into one"])
+            return 1
+    refs, unresolved = _analyze_move_refs(app, moves, src_service)
+    if unresolved:
+        if is_tty() and not args.yes:
+            choice = interactive_choice(
+                "Some data folders are not referenced by the compose file",
+                "I could not find these host folders in the compose file, so I "
+                "cannot update the app to use the new location. Moving them would "
+                "leave the app pointing at nothing.\n"
+                "Nothing has been changed yet.",
+                [("skip", "leave these folders in place", "recommended"),
+                 ("abort", "stop and change nothing", "")],
+                default_key="skip")
+            if choice in (None, "abort"):
+                return 1
+        for m in unresolved:
+            skipped_data.append(m["src"])
+        moves = [m for m in moves if m not in unresolved]
+        if not moves and not same_service and not renaming:
+            print(f"{C.YEL}nothing movable was found; leaving the app alone{C.R}")
+            return 0
+
+    print(f"app:      {app.name} -> {new_name}")
+    print(f"service:  {src_service} -> {dst_service}")
+    for m in moves:
+        print(f"data:     {m['src']} -> {m['dst']}")
+    for p in internal:
+        print(f"data:     {p} {C.DIM}(travels with the service directory){C.R}")
+    for s in skipped_data:
+        print(f"{C.YEL}skip data {s} (left where it is){C.R}")
 
     if args.dry_run:
-        print(f"{C.DIM}DRY RUN: no changes{C.R}")
+        if problems:
+            _print_move_plan([], [], problems)
+            print(f"{C.DIM}DRY RUN: the apply step would ask you how to place "
+                  f"the data folders. Nothing changed.{C.R}")
+        else:
+            print(f"{C.DIM}DRY RUN: no changes{C.R}")
+        return 0
+
+    if same_service and not renaming and not moves:
+        print(f"{C.GRN}nothing to do: the app is already at {src_service} "
+              f"and no data folder needs moving{C.R}")
         return 0
 
     replacements: Dict[str, str] = {}
+    compose_backups: List[Tuple[str, Optional[str]]] = []
     down_done = False
     moved_service = False
     data_moves: List[Tuple[str, str]] = []
+    moved_srcs = {m["src"] for m in moves}
 
     def restart_original():
         if down_done and os.path.isfile(orig_compose):
             p = compose("-f", orig_compose, "up", "-d", cwd=src_service)
             if p.returncode != 0:
-                eprint(f"{C.YEL}could not restart the original app: {first_line(p.stderr)}{C.R}")
+                eprint(f"{C.YEL}could not restart the original app: "
+                       f"{first_line(p.stderr)}{C.R}")
 
     def rollback(reason: str, detail: str = ""):
+        for f, bak in reversed(compose_backups):
+            if bak:
+                try:
+                    restore_file(f, bak)
+                    print(f"{C.YEL}rolled back {f}{C.R}")
+                except ToolError as e:
+                    eprint(f"{C.RED}{e.title}: {f}{C.R}")
         for src, dst in reversed(data_moves):
             try:
                 if os.path.isdir(dst) and not os.path.exists(src):
@@ -4153,34 +4988,38 @@ def cmd_move(args, ctx, apps):
             moved_service = True
             replacements[src_service] = dst_service
 
-        if dst_data and app.data_paths:
-            try:
-                os.makedirs(dst_data, exist_ok=True)
-            except OSError as e:
-                raise RuntimeError(f"cannot create data dir {dst_data}: {e}")
-            for p in app.data_paths:
-                if not os.path.isdir(p):
-                    if moved_service and p.startswith(src_service + os.sep):
-                        carried = os.path.join(dst_service,
-                                               os.path.relpath(p, src_service))
-                        if os.path.isdir(carried):
-                            replacements[p] = carried
-                            print(f"{C.DIM}data carried with the service: "
-                                  f"{p} -> {carried}{C.R}")
-                            continue
-                    print(f"{C.YEL}skip missing data dir {p}{C.R}")
+        # Data that belongs to the moved service directory comes along with it
+        for p in internal:
+            if os.path.isdir(p):
+                # still at the old absolute path: it was moved outside the tree
+                continue
+            if moved_service and p.startswith(src_service + os.sep):
+                carried = os.path.join(dst_service, os.path.relpath(p, src_service))
+                if os.path.isdir(carried):
+                    replacements[p] = carried
+                    print(f"{C.DIM}data carried with the service: "
+                          f"{p} -> {carried}{C.R}")
                     continue
-                base = os.path.basename(p.rstrip("/")) or "data"
-                dst = os.path.join(dst_data, base)
-                if os.path.abspath(p) == os.path.abspath(dst):
+            print(f"{C.YEL}skip missing data dir {p}{C.R}")
+
+        if moves:
+            for m in moves:
+                src, dst = m["src"], m["dst"]
+                if not os.path.isdir(src):
+                    print(f"{C.YEL}skip missing data dir {src}{C.R}")
                     continue
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                except OSError as e:
+                    raise RuntimeError(f"cannot create {os.path.dirname(dst)}: {e}")
                 if os.path.exists(dst):
                     raise RuntimeError(f"data target exists: {dst}")
-                move_dir(p, dst, use_tar=args.tar)
-                data_moves.append((p, dst))
-                replacements[p] = dst
+                move_dir(src, dst, use_tar=args.tar)
+                data_moves.append((src, dst))
+                replacements[src] = dst
+                print(f"{C.GRN}moved data {src} -> {dst}{C.R}")
 
-        if args.rename and args.rename != app.name:
+        if renaming:
             rename_map = rename_service_and_caddy(
                 new_service_root=dst_service,
                 old_project=app.name,
@@ -4193,8 +5032,24 @@ def cmd_move(args, ctx, apps):
             app.compose_file = os.path.join(dst_service, compose_name)
             app.service_root = dst_service
         if replacements:
-            if not rewrite_paths(app, replacements, yes=args.yes, dry_run=args.dry_run):
+            if not rewrite_paths(app, replacements, yes=args.yes, dry_run=args.dry_run,
+                                 applied_out=compose_backups):
                 raise RuntimeError("path rewrite was declined or failed")
+        if moves:
+            if not rewrite_compose_sources(app, moves, src_service, yes=args.yes,
+                                           dry_run=args.dry_run,
+                                           applied_out=compose_backups):
+                raise RuntimeError("compose volume rewrite failed")
+            env_now = os.path.join(app.service_root or src_service, ".env")
+            if not rewrite_env_refs(app, moves, refs, src_service, yes=args.yes,
+                                    dry_run=args.dry_run,
+                                    applied_out=compose_backups,
+                                    env_path=env_now):
+                raise RuntimeError(".env volume rewrite failed")
+            verify = verify_move_rewrites(app, moves)
+            if verify:
+                raise RuntimeError("compose still points at old data: "
+                                   + "; ".join(verify[:4]))
     except Exception as e:  # noqa: BLE001
         rollback(str(e))
         return 1
@@ -4213,6 +5068,9 @@ def cmd_move(args, ctx, apps):
                        "the files are in their new locations; nothing was deleted"],
                 notes=["run `docker logs` on the failing service for the app error"])
     print(f"{C.GRN}move complete: {new_name}{C.R}")
+    if moves:
+        print(f"{C.DIM}rollback data: {PROG} move {new_name} --data-to=<old data root> "
+              f"(or move the folders back by hand){C.R}")
     return 0
 
 # =============================================================================
@@ -4861,7 +5719,7 @@ def cmd_export(args, ctx, apps):
     vols: List[Tuple[ContainerInfo, str, str]] = []
     for ci in app.containers:
         for host, target in ci.bind_mounts:
-            if host.startswith(("/etc/", "/dev/", "/proc/")):
+            if is_plumbing_bind(host, target):
                 continue
             if not os.path.exists(host):
                 eprint(f"{C.YEL}skip missing mount {host} ({ci.name}){C.R}")
@@ -5145,8 +6003,137 @@ def cmd_export(args, ctx, apps):
     return 0
 
 
+def bundle_search_dirs() -> List[str]:
+    """Where a human usually keeps exported bundles (cwd first)."""
+    dirs: List[str] = []
+    raw = [os.getcwd()] + list(BUNDLE_DIRS) + list(BUNDLE_SEARCH_DIRS)
+    for d in raw:
+        p = os.path.abspath(os.path.expanduser(d))
+        if p not in dirs:
+            dirs.append(p)
+    return dirs
+
+
+def discover_bundles(paths: Optional[List[str]] = None,
+                     limit: int = 100) -> List[Dict[str, Any]]:
+    """Find *.tar.gz / *.tgz bundles in the given (or default) folders."""
+    dirs = ([os.path.abspath(os.path.expanduser(p)) for p in paths]
+            if paths else bundle_search_dirs())
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith((".tar.gz", ".tgz")):
+                continue
+            path = os.path.join(d, name)
+            if not os.path.isfile(path):
+                continue
+            real = os.path.realpath(path)
+            if real in seen:
+                continue
+            seen.add(real)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            m = re.match(r"bundle-(.+?)-(\d{8}-\d{4})\.(?:tar\.gz|tgz)$", name)
+            out.append({
+                "path": path, "name": name, "dir": d,
+                "app": m.group(1) if m else "",
+                "date": m.group(2) if m else "",
+                "size": st.st_size, "mtime": st.st_mtime,
+            })
+    out.sort(key=lambda b: b["mtime"], reverse=True)
+    return out[:limit]
+
+
+def _print_bundles(candidates: List[Dict[str, Any]], dirs: List[str],
+                   wanted: str = "") -> None:
+    print(f"\n{C.B}Which bundle do you want to restore?{C.R}")
+    if wanted:
+        print(f"  you gave : {wanted}")
+    print(f"  looked in: {', '.join(dirs) or '(none)'}")
+    if not candidates:
+        print("  I found no *.tar.gz bundle files there.")
+        return
+    print(f"  found {len(candidates)} bundle(s), newest first:")
+    for i, b in enumerate(candidates[:30], 1):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(b["mtime"]))
+        app = f"  [{b['app']}]" if b["app"] else ""
+        print(f"   [{i}] {b['name']}{app}  {human_size(b['size'])}  {when}")
+        print(f"       {b['path']}")
+    if len(candidates) > 30:
+        print(f"   … and {len(candidates) - 30} more")
+
+
+def _pick_bundle(wanted: Optional[str],
+                 explicit_dir: Optional[str] = None) -> Tuple[str, List[Dict[str, Any]], List[str]]:
+    """(chosen path, candidates, searched dirs); empty path when not chosen."""
+    dirs = ([os.path.abspath(os.path.expanduser(explicit_dir))] if explicit_dir
+            else bundle_search_dirs())
+    candidates = discover_bundles(dirs)
+    if wanted:
+        raw = os.path.abspath(os.path.expanduser(wanted))
+        if os.path.isfile(raw):
+            return raw, candidates, dirs
+        base = os.path.basename(raw)
+        exact = [c for c in candidates if c["name"] == base]
+        if len(exact) == 1:
+            return exact[0]["path"], candidates, dirs
+    if not is_tty():
+        return "", candidates, dirs
+    _print_bundles(candidates, dirs, wanted or "")
+    if not candidates:
+        return "", candidates, dirs
+    while True:
+        try:
+            ans = input("  type a number (or a path) — Enter cancels: ").strip()
+        except EOFError:
+            print()
+            return "", candidates, dirs
+        if not ans:
+            return "", candidates, dirs
+        if ans.isdigit() and 1 <= int(ans) <= min(30, len(candidates)):
+            return candidates[int(ans) - 1]["path"], candidates, dirs
+        path = os.path.abspath(os.path.expanduser(ans))
+        if os.path.isfile(path):
+            return path, candidates, dirs
+        print(f"  {C.YEL}that is not a file: {path}{C.R}")
+
+
 def cmd_import(args, ctx, apps):
-    bundle = os.path.abspath(args.bundle)
+    wanted = getattr(args, "bundle", None)
+    bundle = ""
+    searched: List[str] = []
+    candidates: List[Dict[str, Any]] = []
+    if wanted:
+        raw = os.path.abspath(os.path.expanduser(str(wanted)))
+        if os.path.isfile(raw):
+            bundle = raw
+        else:
+            bundle, candidates, searched = _pick_bundle(
+                str(wanted), raw if os.path.isdir(raw) else None)
+    else:
+        bundle, candidates, searched = _pick_bundle(None)
+    if not bundle:
+        return report_problem(
+            "no bundle was selected — nothing was imported",
+            fields=[("you gave", wanted or "(nothing)"),
+                    ("folders searched", "\n".join(searched) or "(none)"),
+                    ("bundles found", "\n".join(
+                        f"{b['name']}  {human_size(b['size'])}  {b['path']}"
+                        for b in candidates[:10]) or "(none)")],
+            cause="import needs one exported bundle file (.tar.gz); the path "
+                  "given did not exist and no bundle was picked",
+            fixes=[f"{PROG} import <the bundle .tar.gz> --dry-run",
+                   "put the bundle in /opt/docker/backup (or the current folder) "
+                   "and run the command again",
+                   f"{PROG} export <app> -o /opt/docker/backup   # on the old host"])
+    bundle = os.path.abspath(bundle)
     if not os.path.isfile(bundle):
         here = os.getcwd()
         near = []
@@ -5481,23 +6468,75 @@ def cmd_import(args, ctx, apps):
 # =============================================================================
 
 def collect_fixables(apps: List[AppInfo]) -> List[Dict[str, Any]]:
-    items = []
+    """Every repairable drift item, one per container/app, with plain wording.
+
+    Sizes use the cheap batch lookup: no image pulls and no per-volume `du`
+    just to render a menu.
+    """
+    items: List[Dict[str, Any]] = []
     for a in apps:
         for ci in a.containers:
-            for v, d in ci.named_volumes:
-                items.append({
-                    "kind": "volume",
-                    "app": a.name, "container": ci.name, "volume": v,
-                    "target_inside": d, "engine": ci.db_engine,
-                    "size": volume_size(v, allow_pull=True),
-                    "suggested": os.path.join(STD_DATA_ROOT, a.name, ci.name),
-                })
+            if not ci.named_volumes:
+                continue
+            vols = [v for v, _d in ci.named_volumes]
+            targets = {v: d for v, d in ci.named_volumes}
+            sizes = [volume_size(v) for v in vols]
+            size = -1 if any(s < 0 for s in sizes) else sum(sizes)
+            items.append({
+                "kind": "volume",
+                "app": a.name, "container": ci.name, "volume": vols[0],
+                "volumes": vols, "targets": targets,
+                "target_inside": targets[vols[0]], "engine": ci.db_engine,
+                "size": size,
+                "suggested": os.path.join(STD_DATA_ROOT, a.name, ci.name),
+                "title": f"{ci.name}: move {len(vols)} Docker volume(s) to a folder",
+                "description": (
+                    f"The container stores its data inside {len(vols)} Docker "
+                    f"named volume(s) ({', '.join(vols)}). This copies the data "
+                    f"to {os.path.join(STD_DATA_ROOT, a.name, ci.name)} and "
+                    f"switches the compose file to a normal bind mount. Verified "
+                    f"before switching; the old volume is kept as a backup."),
+            })
         if "NONSTD_NET" in a.flags:
-            items.append({"kind": "network", "app": a.name})
-        if any(f in a.flags for f in ("NONSTD_DIR", "DATA_OUTSIDE_DOCKDATA", "DATA_INSIDE_PROJECT")):
-            items.append({"kind": "move", "app": a.name})
+            items.append({
+                "kind": "network", "app": a.name,
+                "title": f"{a.name}: join the caddy network",
+                "description": (
+                    "The app is not attached to the shared Docker network that "
+                    "Caddy uses, so domains may return 502. This inspects the "
+                    "host first, then declares the network in compose (reusing "
+                    "an existing one when it clearly matches)."),
+            })
+        move_needed = any(f in a.flags for f in
+                          ("NONSTD_DIR", "DATA_OUTSIDE_DOCKDATA", "DATA_INSIDE_PROJECT"))
+        if move_needed:
+            src_root = os.path.abspath(a.service_root or "")
+            same_service = src_root == os.path.abspath(
+                os.path.join(STD_SERVICE_ROOT, a.name))
+            paths = [p for p in a.data_paths
+                     if same_service or not os.path.abspath(p).startswith(src_root + os.sep)]
+            preview, blockers, _skip = plan_data_moves(
+                a, paths, os.path.join(STD_DATA_ROOT, a.name), False)
+            items.append({
+                "kind": "move", "app": a.name,
+                "moves": preview, "blockers": blockers,
+                "suggested": os.path.join(STD_DATA_ROOT, a.name),
+                "title": f"{a.name}: move to the standard layout",
+                "description": (
+                    "Puts the app's compose folder under "
+                    f"{os.path.join(STD_SERVICE_ROOT, a.name)} and its data "
+                    "folders under the data root. Paths in compose/.env are "
+                    "rewritten (including ./relative and ${VAR} forms), and the "
+                    "result is verified before the app is started."),
+            })
         if any(f.startswith("SQLITE_UNKNOWN") for f in a.flags):
-            items.append({"kind": "sqlite_unknown", "app": a.name})
+            items.append({
+                "kind": "sqlite_unknown", "app": a.name,
+                "title": f"{a.name}: find the SQLite database file",
+                "description": ("The container runs SQLite but the database file "
+                                "was not found in a mounted folder. This asks you "
+                                "for the path inside the container."),
+            })
     return items
 
 def _fix_item_key(i: Dict[str, Any]):
@@ -5531,8 +6570,10 @@ def cmd_fix(args, ctx, apps):
         results = []
         failed = 0
         for i in items:
-            print(f"\n{C.B}>>> {i['kind']} {i.get('app')} "
-                  f"{i.get('container', '')} {i.get('volume', '')}{C.R}")
+            print(f"\n{C.B}>>> {i.get('title') or (i['kind'] + ' ' + str(i.get('app')))}{C.R}")
+            if i.get("description"):
+                for line in str(i["description"]).splitlines():
+                    print(f"    {line}")
             try:
                 rc = do_fix_item(i, ctx, apps, interactive=False,
                                  yes=args.yes, dry_run=args.dry_run)
@@ -5568,15 +6609,34 @@ def cmd_fix(args, ctx, apps):
             print(f"{C.GRN}no more fixable items{C.R}")
             break
         first = items2[0]
-        print(f"\n{C.B}Detected ({len(items2)}): {first['kind']} {first.get('app')}{C.R}")
+        print(f"\n{C.B}Detected ({len(items2)}): {first['kind']} — "
+              f"{first.get('title') or first.get('app')}{C.R}")
+        if first.get("description"):
+            for line in str(first["description"]).splitlines():
+                print(f"  {line}")
         if first["kind"] == "volume":
             print(f"  app:       {first['app']}")
             print(f"  container: {first['container']}")
-            print(f"  volume:    {first['volume']}  ({size_str(first['size'])})")
+            print(f"  volumes:   {', '.join(first.get('volumes') or [first['volume']])}"
+                  f"  ({size_str(first['size'])})")
+            for v, d in (first.get("targets") or {}).items():
+                print(f"             {v} -> {d}")
             print(f"  target:    {first['suggested']}")
+        elif first["kind"] == "move":
+            print(f"  app:       {first['app']}")
+            for m in first.get("moves") or []:
+                print(f"  data:      {m['src']} -> {m['dst']}")
+            for b in first.get("blockers") or []:
+                print(f"  {C.YEL}! {b['kind']} at {b['dst']}{C.R}")
+            print(f"  data root: {first['suggested']}")
         print("  [1] Fix this")
         print("  [2] Skip (next)")
-        print("  [3] Change target path")
+        if first["kind"] == "volume":
+            print("  [3] Change target path")
+        elif first["kind"] == "move":
+            print("  [3] Change data root")
+        else:
+            print("  [3] (not available for this item)")
         print("  [4] Show details")
         print("  [5] Quit")
         ch = (prompt_input("Choice [1]: ", "1").strip() or "1")
@@ -5591,15 +6651,27 @@ def cmd_fix(args, ctx, apps):
             print(f"{C.DIM}skipped for this run{C.R}")
             continue
         if ch == "3":
-            newp = prompt_input("New target path: ", "").strip()
-            if newp:
-                sub = argparse.Namespace(
-                    target=f"{first['app']}/{first['container']}",
-                    data_target=newp, yes=False, dry_run=args.dry_run,
-                )
-                rc = cmd_migrate_db(sub, ctx, apps)
-                if rc != 0:
-                    skipped.add(_fix_item_key(first))
+            if first["kind"] == "volume":
+                newp = prompt_input("New target path: ", "").strip()
+                if newp:
+                    sub = argparse.Namespace(
+                        target=f"{first['app']}/{first['container']}",
+                        data_target=newp, yes=False, dry_run=args.dry_run,
+                    )
+                    rc = cmd_migrate_db(sub, ctx, apps)
+                    if rc != 0:
+                        skipped.add(_fix_item_key(first))
+            elif first["kind"] == "move":
+                newp = prompt_input("New data root: ", "").strip()
+                if newp:
+                    override = dict(first)
+                    override["data_to"] = os.path.abspath(os.path.expanduser(newp))
+                    rc = do_fix_item(override, ctx, apps, interactive=True,
+                                     yes=args.yes, dry_run=args.dry_run)
+                    if rc != 0:
+                        skipped.add(_fix_item_key(first))
+            else:
+                print(f"{C.DIM}this item has no target path to change{C.R}")
             continue
         if ch == "4":
             a = next((x for x in apps if x.name == first["app"]), None)
@@ -5633,7 +6705,7 @@ def do_fix_item(item, ctx, apps, interactive: bool, yes: bool, dry_run: bool) ->
         sub = argparse.Namespace(
             app=app.name,
             to=os.path.join(STD_SERVICE_ROOT, new_name),
-            data_to=os.path.join(STD_DATA_ROOT, new_name),
+            data_to=item.get("data_to") or os.path.join(STD_DATA_ROOT, new_name),
             rename=None, stop=False, tar=False, yes=yes, dry_run=dry_run,
         )
         return cmd_move(sub, ctx, apps)
@@ -5673,27 +6745,105 @@ def cmd_search(args, ctx, apps):
 # ENTRY
 # =============================================================================
 
+def print_help_guide() -> None:
+    """Plain-language guide for humans (also shown in the TUI with `h`)."""
+    p = PROG
+    print(f"{C.B}{p} — what it can do for you{C.R}")
+    print("""
+It reads your Docker host (and Caddy) and tells you the truth about every app:
+what is running, which domain goes where, where the data really lives, and what
+will break. Commands that change something always show a plan first, and never
+merge or overwrite data.
+
+READ-ONLY FIRST
+  list            the board: apps, containers, domains, volumes, problems
+                  list --problems        only apps with a problem
+                  list --volumes         which apps still use Docker volumes
+                  list --networks        which apps Caddy can actually reach
+  doctor          health check per app, with a suggested command per problem
+                  doctor --check-git     also asks each app's git remote
+                  doctor --explain       explains what each issue code means
+  search          find compose files / Caddyfiles by hand
+
+REPAIR (guided, preview-first)
+  fix             walks the drift it found and offers to repair each item:
+                  Docker volume -> normal folder, missing shared network,
+                  non-standard paths, SQLite location. Fail-soft: one failed
+                  item does not stop the rest. `fix --dry-run` shows the plan.
+  move            put one app in the standard layout
+                  (/opt/docker/<app> + /opt/dockdata/<app>/...), rewriting
+                  compose/.env paths (absolute, ./relative and ${VAR} forms)
+  migrate-vol     copy one container's named volume(s) into a normal folder,
+                  verify the copy, switch compose, keep the old volume as a
+                  backup. `unmigrate` reverses it; `prune` deletes backups.
+  add-network     inspect caddy_net first, then declare it in compose
+  rename          rename a service/container and update caddy upstreams
+
+BACKUP / RESTORE (across hosts)
+  export <app> -o DIR    one .tar.gz with compose, data, caddy site and manifest
+  import [file|folder]   restore it; if you omit the file (or give a folder) it
+                         lists the bundles it found and lets you pick one
+
+HOW TO READ THE OUTPUT
+  problem cards say exactly what was tried, what happened, the likely cause,
+  and the command that fixes it. `--json` is for scripts; `--debug` adds a
+  traceback. The TUI (`deploy-tools-tui.py`) shows the same data: press `h`
+  for this help, `d` health check, `f` fix, `e` export, `i` import.
+
+SAFETY RULES
+  * every mutation starts as a dry run; Apply is a separate confirmation
+  * data destinations are never merged: collisions make the tool ask, or stop
+  * a stopped/ambiguous plan aborts before anything is stopped or moved
+  * only `prune` deletes a migrated Docker volume, and only after 7 days
+""")
+    print(f"{C.DIM}More detail: {p} --help, or deploy-tools-spec.md / TUI.md{C.R}")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         prog=PROG,
-        description="Docker/Caddy inventory + migrator",
-        epilog="""views:  list | list --stopped | list --problems | list --volumes
-        list --networks | list --domains   (old --view=full/orphans/drift still works)
+        description="Docker/Caddy inventory, health check and migrator",
+        epilog="""WHAT THE COMMANDS ARE FOR (plain language)
+  list     Read-only truth: every app, container, domain, volume and problem.
+  doctor   Read-only health check with a suggested command for each problem.
+           --check-git also asks each app's git remote if it still answers.
+           --explain prints what each issue code means and why it matters.
+  fix      Guided repair loop (preview first): named volumes -> normal folders,
+           missing shared network, non-standard paths, SQLite location.
+  move     Put one app (compose folder + data) in the standard layout.
+  import   Restore a bundle made by export (pick one from a folder or a list).
+  export   Pack one app (compose + data + caddy) into one .tar.gz for another host.
+  migrate-vol  Copy a named Docker volume into a bind-mount folder, verify it,
+               switch compose, keep the old volume as a backup. migrate-db is an alias.
+  unmigrate    Undo a migrate-vol; the old volume is used again.
+  prune        Delete migrated volumes that were verified and are unused (7d+).
+  add-network  Inspect caddy_net, then declare it in compose (never blind-creates).
+  rename   Rename a service/container and update caddy upstreams.
+  search   Find compose files and Caddyfiles by hand.
 
-flags:
-  --json      machine-readable output
-  -v          extra detail lines (mounts, images, sizes, site files)
-  --wide      show full paths/names inline instead of eliding
-  --dry-run   print the plan for mutating commands, change nothing
-  --yes/-y    do not ask; required for non-interactive mutation
-  --debug     show the traceback behind an unexpected failure
+SAFETY
+  Mutating commands print a plan first and only change files after you confirm.
+  --dry-run means "show me, change nothing". --yes is for automation; a blocked
+  or ambiguous plan refuses safely instead of guessing. Data is never merged:
+  colliding destinations make the tool ask, or stop.
+
+COMMON TASKS
+  what is broken?                     {p} doctor
+  back up one app                     {p} export myapp -o /opt/docker/backup
+  move that backup to another VPS     copy it, then: {p} import
+  stop using Docker volumes           {p} fix --only=volumes
+  what will fix change?               {p} fix --dry-run
+
+GLOBAL FLAGS
+  --json / -v / --wide / --dry-run / --yes / --debug
   --config PATH         optional JSON config (default: XDG config)
   --no-config           ignore the config file
   --no-audit            do not write the operation audit log
+  --no-cache            ignore the compose-config cache (fresh docker read)
   --data-root PATH      override the standard data root
   --services-dir PATH   extra root to scan for compose files (repeatable)
   --caddy-root PATH     where the Caddyfile lives, if auto-detect is wrong
-""",
+""".format(p=PROG),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--verbose", "-v", action="store_true")
@@ -5701,6 +6851,8 @@ flags:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", "-y", action="store_true")
     ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--no-cache", dest="no_cache", action="store_true",
+                    help="ignore the compose-config cache and re-read docker")
     ap.add_argument("--config", default=None, help="optional JSON config path")
     ap.add_argument("--no-config", dest="no_config", action="store_true",
                     help="ignore the config file and use env/defaults")
@@ -5726,10 +6878,12 @@ flags:
     p.add_argument("--networks", action="store_true", help="network → members, caddy reachability")
     p.add_argument("--domains", action="store_true", help="domain → container → site/state")
 
-    p = sp.add_parser("doctor", help="per-app detail with issues and suggested commands")
+    p = sp.add_parser("doctor", help="read-only health check per app with suggested commands")
     p.add_argument("--app")
     p.add_argument("--check-git", dest="check_git", action="store_true",
                    help="probe each app's git remote (network, 10s timeout, prompts disabled)")
+    p.add_argument("--explain", action="store_true",
+                   help="explain what each issue code means and how to read it")
     p.add_argument("--strict", action="store_true",
                    help="exit 1 if any err-level issue is found (for CI)")
 
@@ -5759,7 +6913,9 @@ flags:
                    help="include .git/ (default: excluded; tokens may live in .git/config)")
 
     p = sp.add_parser("import", help="restore a bundle into the standard layout")
-    p.add_argument("bundle")
+    p.add_argument("bundle", nargs="?", default=None,
+                   help="bundle .tar.gz file, OR a folder that contains bundles; "
+                        "omit it to pick from the usual folders")
     p.add_argument("--rename", default=None, help="restore under a different app name")
     p.add_argument("--service-root", dest="service_root", default=None,
                    help=f"default: {STD_SERVICE_ROOT}")
@@ -5796,12 +6952,15 @@ flags:
     p = sp.add_parser("search", help="manual discovery of compose files and Caddyfiles")
     p.add_argument("roots", nargs="*")
 
+    p = sp.add_parser("help", help="plain-language guide: what each command does")
+
     # Accept the global flags after the subcommand too (`list --json`, `fix -y`).
     # SUPPRESS keeps the parent value when the sub-flag is not given.
     for sub in sp.choices.values():
         for flag, kw in (("--json", {}), ("--verbose", {"aliases": ["-v"]}),
                          ("--no-color", {}), ("--dry-run", {}),
                          ("--debug", {}), ("--no-audit", {}),
+                         ("--no-cache", {}),
                          ("--no-config", {}),
                          ("--yes", {"aliases": ["-y"]})):
             names = [flag] + kw.pop("aliases", [])
@@ -5842,6 +7001,9 @@ def _host_issues_to_stderr(apps, ctx):
 
 def _dispatch(args, apps, ctx) -> int:
     cmd = args.cmd
+    if cmd == "help":
+        print_help_guide()
+        return 0
     if cmd == "list":
         if args.app:
             matched = [a for a in apps
@@ -5901,6 +7063,8 @@ def main():
             cfg["data_root"] = args.data_root_override
         if args.no_audit:
             cfg["audit_log"] = False
+        if getattr(args, "no_cache", False):
+            cfg["compose_cache"] = False
         apply_config(cfg)
         if cfg_problems:
             report_warning(
@@ -5908,8 +7072,8 @@ def main():
                 fields=[("path", CONFIG_PATH)],
                 notes=cfg_problems,
                 fixes=["fix the JSON file, or run with --no-config"])
-        if cmd == "search":
-            rc = cmd_search(args, {}, [])
+        if cmd in ("search", "help"):
+            rc = cmd_search(args, {}, []) if cmd == "search" else print_help_guide() or 0
         else:
             health = ensure_deps(cmd)
             apps, ctx = build_inventory(args.caddy_root,

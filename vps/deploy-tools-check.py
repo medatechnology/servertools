@@ -1021,6 +1021,193 @@ def main():
     check("cli data-root flag", parsed.data_root_override == "/srv/data")
     parsed2 = pa.parse_args(["--no-config", "list"])
     check("cli no-config flag", parsed2.no_config is True)
+    parsed3 = pa.parse_args(["--no-cache", "list"])
+    check("cli no-cache flag", parsed3.no_cache is True)
+    parsed4 = pa.parse_args(["import"])
+    check("cli import bundle optional", parsed4.bundle is None)
+    parsed5 = pa.parse_args(["help"])
+    check("cli help command", parsed5.cmd == "help")
+    parsed6 = pa.parse_args(["doctor", "--explain"])
+    check("cli doctor explain", parsed6.explain is True)
+
+    print("fix: plumbing mounts are never treated as data")
+    check("docker.sock not data",
+          not inv.is_data_bind("/var/run/docker.sock", "/var/run/docker.sock", True))
+    certdir = mkdtemp()
+    try:
+        cert = os.path.join(certdir, "site.pem")
+        with open(cert, "w") as f:
+            f.write("cert")
+        check("cert file not data", not inv.is_data_bind(cert, "/cert.pem", True))
+    finally:
+        shutil.rmtree(certdir, ignore_errors=True)
+    check("read-only config not data",
+          not inv.is_data_bind("/opt/docker/x/conf", "/conf", False))
+    check("regular data dir is data",
+          inv.is_data_bind("/opt/docker/x/public", "/srv", True))
+    rawm = [{"Name": "/x_fe", "Config": {"Image": "nginx:1.27", "Labels": {}},
+             "State": {"Status": "running"},
+             "HostConfig": {"LogConfig": {"Type": "json-file", "Config": {}}},
+             "NetworkSettings": {"Networks": {}, "Ports": {}},
+             "Mounts": [{"Type": "bind", "Source": "/var/run/docker.sock",
+                         "Destination": "/var/run/docker.sock", "RW": True},
+                        {"Type": "bind", "Source": "/opt/keys/site.pem",
+                         "Destination": "/cert.pem", "RW": False}]}]
+    cis = inv.inspect_containers(rawm)
+    check("bind rw parsed", cis[0].bind_rw.get("/opt/keys/site.pem") is False,
+          cis[0].bind_rw)
+
+    print("fix: one item per container, cheap sizes")
+    old_size = inv.volume_size
+    inv.volume_size = lambda *a, **k: -1
+    try:
+        vols = inv.ContainerInfo(name="m_db", service="db", image="postgres:16",
+                                 state="running", status_text="up",
+                                 named_volumes=[("v1", "/a"), ("v2", "/b")])
+        mapp = inv.AppInfo(name="m", containers=[vols])
+        items = inv.collect_fixables([mapp])
+        check("one volume item per container", len(items) == 1, items)
+        check("volume item lists all volumes",
+              items and items[0].get("volumes") == ["v1", "v2"], items)
+        check("fix item has plain description",
+              bool(items and items[0].get("description")
+                   and items[0].get("title")), items[:1])
+    finally:
+        inv.volume_size = old_size
+
+    print("fix: log rotation respects daemon-wide defaults")
+    old_daemon = inv.daemon_log_defaults
+    try:
+        bad_app = inv.AppInfo(name="bad", containers=[
+            inv.ContainerInfo(name="bad_fe", service="fe", image="nginx:1.27",
+                              state="running", status_text="up",
+                              restart_policy="always", log_driver="json-file",
+                              log_opts={})])
+        inv.daemon_log_defaults = lambda refresh=False: {
+            "found": True, "path": "/etc/docker/daemon.json",
+            "driver": "json-file", "max_size": True, "rotates": True,
+            "error": ""}
+        ctx_dl = {"daemon_log": inv.daemon_log_defaults()}
+        got_log = codes(inv.run_checks([bad_app], ctx_dl))
+        check("daemon rotation suppresses LOG_NO_ROTATE",
+              "LOG_NO_ROTATE" not in got_log, got_log)
+        ctx_nod = {"daemon_log": {"found": False, "rotates": False,
+                                  "driver": "", "path": ""}}
+        check("no daemon rotation still warns",
+              "LOG_NO_ROTATE" in codes(inv.run_checks([bad_app], ctx_nod)))
+    finally:
+        inv.daemon_log_defaults = old_daemon
+
+    print("move: relative compose sources are rewritten, not lost")
+    tmp = mkdtemp()
+    old_move = (inv.STD_SERVICE_ROOT, inv.STD_DATA_ROOT, inv.compose,
+                inv.confirm, inv.is_tty)
+    try:
+        stdroot = os.path.join(tmp, "docker")
+        datroot = os.path.join(tmp, "dockdata")
+        src = os.path.join(stdroot, "shop")
+        os.makedirs(src)
+        compose = os.path.join(src, "compose.yml")
+        with open(compose, "w") as f:
+            f.write("services:\n  db:\n    image: postgres:16\n    volumes:\n"
+                    "      - ./data:/var/lib/postgresql/data\n")
+        data_dir = os.path.join(src, "data")
+        os.makedirs(data_dir)
+        with open(os.path.join(data_dir, "PG_VERSION"), "w") as f:
+            f.write("16\n")
+        mv_app = inv.AppInfo(name="shop", service_root=src, compose_file=compose,
+                             state="exited", data_paths=[data_dir],
+                             data_owners={data_dir: ["shop_db_1"]})
+        inv.STD_SERVICE_ROOT = stdroot
+        inv.STD_DATA_ROOT = datroot
+        inv.compose = lambda *a, **k: FakeResp(0)
+        inv.confirm = lambda *a, **k: True
+        inv.is_tty = lambda: False
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = inv.cmd_move(inv.argparse.Namespace(
+                app="shop", to=src, data_to=os.path.join(datroot, "shop"),
+                rename=None, stop=False, tar=False, yes=True, dry_run=False),
+                {}, [mv_app])
+        text = open(compose).read()
+        new_data = os.path.join(datroot, "shop", "data")
+        check("move rc", rc == 0, rc)
+        check("move rewrote relative source",
+              new_data.replace("\\", "/") in text.replace("\\", "/"), text)
+        check("move removed ./data reference", "./data" not in text, text)
+        check("move placed data",
+              os.path.isfile(os.path.join(new_data, "PG_VERSION")))
+        check("move removed old folder", not os.path.isdir(data_dir))
+
+        # same-name folders from two containers get one folder per container
+        mv_app.data_paths = [os.path.join(src, "a", "data"),
+                             os.path.join(src, "b", "data")]
+        os.makedirs(mv_app.data_paths[0]); os.makedirs(mv_app.data_paths[1])
+        mv_app.data_owners = {mv_app.data_paths[0]: ["shop_a_1"],
+                              mv_app.data_paths[1]: ["shop_b_1"]}
+        moves, problems, _sk = inv.plan_data_moves(
+            mv_app, mv_app.data_paths, os.path.join(datroot, "shop2"), False)
+        check("collision detected", bool(problems), problems)
+        moves2, problems2, _sk2 = inv.plan_data_moves(
+            mv_app, mv_app.data_paths, os.path.join(datroot, "shop2"), True)
+        check("container subdirs resolve collision",
+              not problems2 and len({m["dst"] for m in moves2}) == 2, moves2)
+        check("container subdir naming",
+              all(os.sep + ("shop_a_1" if m["owners"] == ["shop_a_1"]
+                            else "shop_b_1") + os.sep in m["dst"] for m in moves2),
+              [m["dst"] for m in moves2])
+    finally:
+        (inv.STD_SERVICE_ROOT, inv.STD_DATA_ROOT, inv.compose,
+         inv.confirm, inv.is_tty) = old_move
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("import: bundles are discovered in folders")
+    tmp = mkdtemp()
+    try:
+        bdir = os.path.join(tmp, "backup")
+        os.makedirs(bdir)
+        for name in ("bundle-shop-20261212-1010.tar.gz",
+                     "bundle-api-20261213-1111.tar.gz"):
+            with open(os.path.join(bdir, name), "wb") as f:
+                f.write(b"x")
+        found = inv.discover_bundles([bdir])
+        check("import discovery finds bundles", len(found) == 2, found)
+        check("import discovery parses app",
+              {b["app"] for b in found} == {"shop", "api"}, found)
+        check("import discovery newest first",
+              found[0]["name"].startswith("bundle-api-"), found)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("speed: compose config is cached and only runs once")
+    tmp = mkdtemp()
+    old_speed = (inv.compose, inv.COMPOSE_CACHE_DIR, inv.COMPOSE_CACHE_ENABLED,
+                 dict(inv._COMPOSE_NORM_MEM))
+    try:
+        cf = os.path.join(tmp, "compose.yml")
+        with open(cf, "w") as f:
+            f.write("services:\n  fe:\n    image: nginx:1.27\n")
+        calls = {"n": 0}
+
+        def counting_compose(*a, **k):
+            calls["n"] += 1
+            return FakeResp(0, json.dumps({"services": {"fe": {}},
+                                           "networks": {}}))
+
+        inv.compose = counting_compose
+        inv.COMPOSE_CACHE_DIR = os.path.join(tmp, "cache")
+        inv.COMPOSE_CACHE_ENABLED = True
+        inv._COMPOSE_NORM_MEM.clear()
+        first, err1 = inv.normalize_compose(cf)
+        second, err2 = inv.normalize_compose(cf)
+        check("cache first read", first is not None and err1 is None, first)
+        check("cache avoids second subprocess", calls["n"] == 1, calls)
+        check("cache returns same result", second == first, (second, first))
+    finally:
+        (inv.compose, inv.COMPOSE_CACHE_DIR, inv.COMPOSE_CACHE_ENABLED,
+         _mem) = old_speed
+        inv._COMPOSE_NORM_MEM.clear()
+        inv._COMPOSE_NORM_MEM.update(_mem)
+        shutil.rmtree(tmp, ignore_errors=True)
 
     print()
     if fails:
