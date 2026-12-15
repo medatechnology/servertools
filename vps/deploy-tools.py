@@ -18,7 +18,7 @@ Subcommands:
   fix           Interactive/--fix-all migration loop (volumes, networks, paths, renames)
   move          Move/rename an app to the standard layout
   export        Bundle one app (compose + data + caddy) into a single .tar.gz
-  import        Restore a bundle on another VPS in the standard layout
+  import        Import a bundle on another VPS in the standard layout
   migrate-vol   Migrate ANY named volume -> bind mount (DB, redis, object store, generic)
   migrate-db    Alias of migrate-vol that also runs a DB health probe
   unmigrate     Roll back a migrate-vol (restore compose, use the kept volume)
@@ -42,6 +42,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -911,10 +912,14 @@ def interactive_choice(title: str, explain: str,
 def expand_roots(roots):
     import glob as _g
     out = []
+    seen = set()
     for r in roots:
         for m in _g.glob(os.path.expanduser(r)):
             if os.path.isdir(m):
-                out.append(os.path.abspath(m))
+                p = os.path.abspath(m)
+                if p not in seen:
+                    seen.add(p)
+                    out.append(p)
     return out
 
 def safe_rel(p, base):
@@ -969,6 +974,26 @@ def is_special_bind(host: str, dest: str = "", rw: bool = True) -> bool:
 
 def is_data_bind(host: str, dest: str = "", rw: bool = True) -> bool:
     return not is_special_bind(host, dest, rw)
+
+
+def bind_skip_reason(host: str, dest: str = "", rw: bool = True) -> str:
+    """Why a bind is NOT app data (empty string when it is app data).
+
+    Mirrors is_special_bind(), which issue detection uses, and gives the
+    export manifest's `skipped` list a human-readable reason.
+    """
+    if not host:
+        return "mount has no host path"
+    if is_plumbing_bind(host, dest):
+        return "plumbing/system path"
+    if not rw:
+        return "read-only mount (config, not app data)"
+    try:
+        if os.path.exists(host) and not os.path.isdir(host):
+            return "single-file/device mount (config, not app data)"
+    except OSError:
+        pass
+    return ""
 
 
 _DAEMON_LOG_CACHE: Optional[Dict[str, Any]] = None
@@ -1081,6 +1106,7 @@ class AppInfo:
     state: str = "UNKNOWN"
     compose_services: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     compose_networks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    compose_volumes: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     compose_error: Optional[Dict[str, Any]] = None
     git: Optional[Dict[str, Any]] = None
 
@@ -2009,6 +2035,7 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
                 app.networks = nets
                 app.compose_services = (norm.get("services") or {})
                 app.compose_networks = compose_network_topology(norm)
+                app.compose_volumes = (norm.get("volumes") or {})
                 declared = {v["name"] for v in app.compose_networks.values()}
                 if DEFAULT_NET not in nets and DEFAULT_NET not in declared:
                     app.add_flag("NONSTD_NET")
@@ -3425,13 +3452,81 @@ def _short_volume_refs(text: str, volname: str) -> int:
     return short + long_
 
 
+def _compose_service_span(lines: List[str], service: str) -> Optional[Tuple[int, int]]:
+    """(start, end) of one service block under top-level `services:`."""
+    if not service:
+        return None
+    svc_start = None
+    for i, line in enumerate(lines):
+        if re.match(r"^services\s*:\s*$", line.rstrip("\r\n")):
+            svc_start = i
+            break
+    if svc_start is None:
+        return None
+    for i in range(svc_start + 1, len(lines)):
+        raw = lines[i].rstrip("\r\n")
+        m = re.match(r"^(\s+)" + re.escape(service) + r"\s*:\s*$", raw)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            other = lines[j]
+            if not other.strip():
+                continue
+            ind = len(other) - len(other.lstrip())
+            if ind <= indent and not other.lstrip().startswith("#"):
+                end = j
+                break
+        return i, end
+    return None
+
+
+def _compose_volume_decl_keys(text: str) -> Dict[str, str]:
+    """Top-level `volumes:` key -> effective volume name (best effort)."""
+    out: Dict[str, str] = {}
+    lines = text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if re.match(r"^volumes\s*:\s*$", line.rstrip()):
+            start = i
+            break
+    if start is None:
+        return out
+    key = None
+    child_indent: Optional[int] = None
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith((" ", "\t")):
+            break
+        if child_indent is None:
+            child_indent = len(line) - len(line.lstrip())
+        key_re = (r"^" + " " * child_indent +
+                  r"([\"']?)([A-Za-z0-9][A-Za-z0-9._-]*)\1\s*:\s*$")
+        m = re.match(key_re, line) if child_indent is not None else None
+        if m:
+            key = m.group(2)
+            out.setdefault(key, key)
+            continue
+        if key:
+            mm = re.match(r"^\s+name\s*:\s*[\"']?([^\"'\s#]+)", line)
+            if mm:
+                out[key] = mm.group(1)
+    return out
+
+
 def edit_compose_bindmount(compose_file: str, service: str, target_inside: str,
-                            volname: str, new_host_path: str, yes: bool, dry_run: bool) -> bool:
+                            volname: str, new_host_path: str, yes: bool, dry_run: bool,
+                            vol_key: Optional[str] = None,
+                            project: Optional[str] = None) -> bool:
     """Replace a service volume entry (short or long syntax) with a bind mount.
 
-    Supports `- vol:/path`, `- vol:/path:ro`, quoted values, and
-    `type: volume / source: vol / target: /path`. On a miss it explains
-    exactly what it looked for and leaves the file untouched.
+    Understands `- vol:/path`, `- /anonymous/path`, `:ro/rw/z/Z` flags,
+    quoted values, and `type: volume / source: vol / target: /path`.
+    `vol_key` is the compose top-level key (e.g. `data`) while `volname` is
+    Docker's effective name (e.g. `myapp_data`); both are tried. On a miss it
+    explains exactly what it looked for and leaves the file untouched.
     """
     try:
         text = read_text_file(compose_file)
@@ -3439,54 +3534,143 @@ def edit_compose_bindmount(compose_file: str, service: str, target_inside: str,
         report_file_error(compose_file, e, "read the compose file")
         return False
     lines = text.splitlines(keepends=True)
-    replaced = False
-    flags = ""
+    span = _compose_service_span(lines, service)
+    lo, hi = span if span else (0, len(lines))
+    decl_keys = _compose_volume_decl_keys(text)
 
-    pat = re.compile(
-        r"^(\s*-\s*)([\"']?)" + re.escape(volname) + r"\2\s*:\s*"
-        r"([\"']?)" + re.escape(target_inside) + r"\3(\s*:(?:ro|rw|z|Z))?\s*$")
-    for i, ln in enumerate(lines):
-        m = pat.match(ln.rstrip("\n"))
-        if m:
-            flags = m.group(4) or ""
-            lines[i] = f"{m.group(1)}{new_host_path}:{target_inside}{flags}\n"
+    candidates: List[str] = []
+
+    def add_cand(value: Any) -> None:
+        val = str(value or "").strip()
+        if val and val not in candidates:
+            candidates.append(val)
+
+    add_cand(vol_key)
+    add_cand(volname)
+    if project and volname.startswith(str(project) + "_"):
+        add_cand(volname[len(str(project)) + 1:])
+    for key, eff in decl_keys.items():
+        if key == volname or eff == volname:
+            add_cand(key)
+
+    flag_re = r"(?P<flags>(?:\s*:\s*(?:ro|rw|z|Z)(?:\s*,\s*(?:ro|rw|z|Z))*)?)"
+    replaced = False
+
+    def quoted_path(p: str) -> str:
+        return f'"{p}"' if re.search(r"\s", p) else p
+
+    for src in candidates:
+        pat = re.compile(
+            r"^(\s*-\s*)([\"']?)" + re.escape(src) + r"\2\s*:\s*"
+            r"([\"']?)" + re.escape(target_inside) + r"\3" + flag_re + r"\s*$")
+        # A whole-entry quote (`- "src:/target"`) is valid compose too.
+        pat_q = re.compile(
+            r"^(\s*-\s*)([\"'])" + re.escape(src) + r"\s*:\s*" +
+            re.escape(target_inside) + flag_re + r"\2\s*$")
+        for i in range(lo, hi):
+            m = pat.match(lines[i].rstrip("\r\n"))
+            whole_quoted = False
+            if not m:
+                m = pat_q.match(lines[i].rstrip("\r\n"))
+                whole_quoted = bool(m)
+            if not m:
+                continue
+            flags = m.group("flags") or ""
+            ending = "\r\n" if lines[i].endswith("\r\n") else "\n"
+            entry = f"{new_host_path}:{target_inside}{flags}"
+            if whole_quoted:
+                entry = f'{m.group(2)}{entry}{m.group(2)}'
+            lines[i] = f"{m.group(1)}{entry}{ending}"
             replaced = True
+    if replaced:
+        _maybe_drop_volume_decls(lines, candidates, decl_keys)
 
     if not replaced:
         # long syntax: - type: volume / source: vol / target: /path
-        for i, ln in enumerate(lines):
-            if not re.match(r"^\s*-\s*type:\s*volume\s*$", ln.rstrip("\n")):
+        for i in range(lo, hi):
+            if not re.match(r"^\s*-\s*type:\s*[\"']?volume[\"']?\s*$",
+                            lines[i].rstrip("\r\n")):
                 continue
-            j = i + 1
+            item_indent = len(lines[i]) - len(lines[i].lstrip())
             src_line = tgt_line = None
-            while j < len(lines) and (lines[j].startswith(" ") or not lines[j].strip()):
-                if re.match(r"^\s+source:\s*[\"']?" + re.escape(volname) + r"[\"']?\s*$",
-                            lines[j]):
-                    src_line = j
+            any_source = False
+            j = i + 1
+            while j < len(lines):
+                raw = lines[j].rstrip("\r\n")
+                if not raw.strip():
+                    j += 1
+                    continue
+                ind = len(lines[j]) - len(lines[j].lstrip())
+                if ind <= item_indent:
+                    break
+                if re.match(r"^\s+source\s*:", raw):
+                    any_source = True
+                for src in candidates:
+                    if re.match(r"^\s+source:\s*[\"']?" + re.escape(src) +
+                                r"[\"']?\s*$", raw):
+                        src_line = j
                 if re.match(r"^\s+target:\s*[\"']?" + re.escape(target_inside) +
-                            r"[\"']?\s*$", lines[j]):
+                            r"[\"']?\s*$", raw):
                     tgt_line = j
-                if tgt_line and src_line:
+                if tgt_line is not None and src_line is not None:
                     break
                 j += 1
-            if src_line is not None and tgt_line is not None:
-                lines[i] = re.sub(r"type:\s*volume", "type: bind", lines[i])
-                lines[src_line] = re.sub(r"source:.*", f"source: {new_host_path}",
-                                         lines[src_line])
+            if tgt_line is None:
+                continue
+            if src_line is not None:
+                lines[i] = re.sub(r"type:\s*[\"']?volume[\"']?", "type: bind", lines[i])
+                lines[src_line] = re.sub(
+                    r"source:.*",
+                    f"source: {quoted_path(new_host_path)}", lines[src_line])
                 replaced = True
-                break
+            elif not any_source:
+                # anonymous volume long syntax: type: volume + target, no source
+                lines[i] = re.sub(r"type:\s*[\"']?volume[\"']?", "type: bind", lines[i])
+                indent = re.match(r"^(\s*)", lines[tgt_line]).group(1)
+                ending = "\r\n" if lines[tgt_line].endswith("\r\n") else "\n"
+                lines.insert(tgt_line + 1,
+                             f"{indent}source: {quoted_path(new_host_path)}{ending}")
+                replaced = True
+            else:
+                continue
+            break
+        if replaced:
+            _maybe_drop_volume_decls(lines, candidates, decl_keys)
+
+    if not replaced and span is not None:
+        # anonymous volume, short syntax: - /path (target only)
+        anon = re.compile(r"^(\s*-\s*)([\"']?)" + re.escape(target_inside) +
+                          r"\2" + flag_re + r"\s*$")
+        anon_q = re.compile(r"^(\s*-\s*)([\"'])" + re.escape(target_inside) +
+                            flag_re + r"\2\s*$")
+        for i in range(lo, hi):
+            m = anon.match(lines[i].rstrip("\r\n"))
+            whole_quoted = False
+            if not m:
+                m = anon_q.match(lines[i].rstrip("\r\n"))
+                whole_quoted = bool(m)
+            if m:
+                ending = "\r\n" if lines[i].endswith("\r\n") else "\n"
+                entry = f"{new_host_path}:{target_inside}{m.group('flags') or ''}"
+                if whole_quoted:
+                    entry = f'{m.group(2)}{entry}{m.group(2)}'
+                lines[i] = f"{m.group(1)}{entry}{ending}"
+                replaced = True
 
     if not replaced:
-        hits = [ln.strip() for ln in lines if volname in ln][:6]
+        hits = [ln.strip() for ln in lines
+                if volname and volname in ln][:6]
         report_problem(
             f"cannot rewrite volume '{volname}' in {compose_file}",
             fields=[("service", service or "(unknown)"),
-                    ("volume", volname),
+                    ("volume", volname or "(anonymous)"),
+                    ("compose key", vol_key or "(none)"),
                     ("target", target_inside),
                     ("file", compose_file),
                     ("lines mentioning it", "\n".join(hits) or "(none)")],
             cause="the compose entry is not in a form this tool can safely rewrite "
-                  "(unusual quoting, anchors, or a generated override file)",
+                  "(unusual quoting, anchors, a generated override file, or the "
+                  "service key is not the one Docker reports)",
             fixes=[f"docker compose -f {shq(compose_file)} config   # see the normalized form",
                    f"replace it by hand with: {new_host_path}:{target_inside}",
                    "then re-run the same command"],
@@ -3494,9 +3678,19 @@ def edit_compose_bindmount(compose_file: str, service: str, target_inside: str,
         return False
 
     new_text = "".join(lines)
-    if _short_volume_refs(new_text, volname) == 0:
-        new_text = _drop_volume_decl(new_text, volname)
     return write_file_confirm(compose_file, new_text, yes, dry_run)
+
+
+def _maybe_drop_volume_decls(lines: List[str], candidates: List[str],
+                             decl_keys: Dict[str, str]) -> None:
+    """Drop a top-level volume key only when nothing references it anymore."""
+    text = "".join(lines)
+    for key in decl_keys:
+        if key not in candidates:
+            continue
+        if _short_volume_refs(text, key) == 0:
+            text = _drop_volume_decl(text, key)
+    lines[:] = text.splitlines(keepends=True)
 
 # =============================================================================
 # MIGRATE VOLUME -> BIND MOUNT  (ledger-backed, verified, reversible)
@@ -3581,20 +3775,132 @@ def _in_tree(mounts: List[str], script: str) -> Optional[str]:
     return (p.stdout or "").strip() or None
 
 
-def tree_fingerprint(mounts: List[str], mode: str = "hash") -> Optional[str]:
+def _tree_sort_key(rel: str) -> bytes:
+    return rel.encode("utf-8", "surrogateescape")
+
+
+def dir_fingerprint(path: str, mode: str = "hash") -> Optional[str]:
+    """Order-independent tree fingerprint for a directory.
+
+    Sorted relative paths + type + permission bits + size + content hash
+    (or symlink target). mtime/uid/gid are deliberately ignored: a faithful
+    `cp -a` / tar copy on another filesystem must still produce the same
+    fingerprint. The old implementation hashed a raw tar stream, whose member
+    order depends on filesystem readdir order — a valid bundle could then
+    look "corrupted" on the target host.
+    """
+    if mode == "none":
+        return None
+    if not os.path.isdir(path):
+        return None
+    records: List[Tuple[str, str, int, int, str]] = []
+    files = 0
+    total = 0
+    try:
+        st = os.lstat(path)
+        records.append(("dir", ".", stat.S_IMODE(st.st_mode), 0, ""))
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            for name in list(dirnames) + list(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, path)
+                lst = os.lstat(full)
+                perm = stat.S_IMODE(lst.st_mode)
+                if stat.S_ISLNK(lst.st_mode):
+                    records.append(("link", rel, perm, 0, os.readlink(full)))
+                elif stat.S_ISDIR(lst.st_mode):
+                    records.append(("dir", rel, perm, 0, ""))
+                elif stat.S_ISREG(lst.st_mode):
+                    files += 1
+                    total += lst.st_size
+                    if mode == "size":
+                        continue
+                    digest = file_sha256(full)
+                    if digest is None:
+                        return None
+                    records.append(("file", rel, perm, lst.st_size, digest))
+                else:
+                    records.append(("other", rel, perm, 0, ""))
+    except OSError:
+        return None
     if mode == "size":
-        # File count + exact byte count of a tar stream. `du -sk` varies by
-        # filesystem block size and produced false mismatches on bind mounts.
+        return f"{files} files {total} B"
+    records.sort(key=lambda r: _tree_sort_key(r[1]))
+    h = hashlib.sha256()
+    for rec in records:
+        h.update(json.dumps(rec, separators=(",", ":")).encode(
+            "utf-8", "surrogateescape") + b"\n")
+    return h.hexdigest()
+
+
+def legacy_tree_fingerprint(mounts: List[str], mode: str = "hash") -> Optional[str]:
+    """The v1 fingerprint. Kept only to read bundles exported by older tools.
+
+    It hashes a tar stream in filesystem order, so it is NOT stable across
+    copies/filesystems. New exports use dir_fingerprint().
+    """
+    if mode == "none":
+        return None
+    if mode == "size":
         return _in_tree(mounts, "cd /from && "
                                 "printf '%s files ' \"$(find . -type f | wc -l)\"; "
                                 "tar -cf - . | wc -c")
     return _in_tree(mounts, "tar -C /from -cf - . | sha256sum | cut -d' ' -f1")
 
-def volume_fingerprint(volname: str, mode: str) -> Optional[str]:
-    return tree_fingerprint(["-v", f"{volname}:/from:ro"], mode)
 
-def dir_fingerprint(path: str, mode: str) -> Optional[str]:
-    return tree_fingerprint(["-v", f"{path}:/from:ro"], mode)
+def legacy_dir_fingerprint(path: str, mode: str) -> Optional[str]:
+    return legacy_tree_fingerprint(["-v", f"{path}:/from:ro"], mode)
+
+
+def legacy_path_fingerprint(path: str, mode: str) -> Optional[str]:
+    if mode == "none":
+        return None
+    if os.path.isdir(path):
+        return legacy_dir_fingerprint(path, mode)
+    if not os.path.isfile(path):
+        return None
+    if mode == "size":
+        try:
+            return f"1 file {os.path.getsize(path)}"
+        except OSError:
+            return None
+    return file_sha256(path)
+
+
+def verify_volume_copy(volname: str, target: str, mode: str = "hash"
+                       ) -> Tuple[bool, str, str]:
+    """(equal, detail, cause) for a named volume vs its host copy.
+
+    The comparison happens inside one helper container, so it sees both
+    trees with the same permissions. `diff -r` is order-independent.
+    """
+    if mode == "none":
+        return True, "", ""
+    if not ensure_alpine():
+        return False, "", "the helper image is unavailable"
+    if mode == "size":
+        script = (
+            'for d in /from /to; do '
+            'n=$(cd "$d" && find . -type f | wc -l); '
+            'b=$(cd "$d" && find . -type f -exec stat -c %s {} + '
+            '| awk \'{s+=$1} END {print s+0}\'); '
+            'printf "%s files %s B\\n" "$n" "$b"; done')
+        p = docker("run", "--rm", "-v", f"{volname}:/from:ro",
+                   "-v", f"{target}:/to:ro", ALPINE_IMAGE, "sh", "-c", script)
+        if p.returncode != 0:
+            return False, first_line(p.stderr), "the helper command failed"
+        lines = [x for x in (p.stdout or "").splitlines() if x.strip()]
+        if len(lines) != 2:
+            return False, first_line(p.stdout), "unexpected helper output"
+        return (lines[0] == lines[1], f"{lines[0]} vs {lines[1]}", "")
+    p = docker("run", "--rm", "-v", f"{volname}:/from:ro",
+               "-v", f"{target}:/to:ro", ALPINE_IMAGE,
+               "sh", "-c", "diff -r /from /to")
+    if p.returncode == 0:
+        return True, "", ""
+    detail = first_lines((p.stdout or "") + (p.stderr or ""), 8)
+    if p.returncode == 1:
+        return False, detail, "the copy is not byte-identical to the source"
+    return False, detail or first_line(p.stderr), "the helper command failed"
 
 def volume_users(apps: List[AppInfo], volname: str) -> List[str]:
     return [f"{a.name}/{ci.name}" for a in apps for ci in a.containers
@@ -3686,7 +3992,7 @@ def cmd_migrate_vol(args, ctx, apps):
                 problems_local.append(
                     f"{volname}: needs {human_size(int(size * 1.15))}, "
                     f"only {human_size(free)} free on {target}")
-            if verify_mode == "hash" and volume_fingerprint(volname, "hash") is None:
+            if verify_mode != "none" and not ensure_alpine():
                 problems_local.append(
                     f"{volname}: cannot read the volume to verify it "
                     f"(helper image {ALPINE_IMAGE} unavailable?)")
@@ -3790,27 +4096,27 @@ def cmd_migrate_vol(args, ctx, apps):
                        f"then retry: {PROG} migrate-vol {app.name}/{ci.name} --dry-run"])
 
         # 3. verify — byte-identical tree or we roll back
-        src_fp = volume_fingerprint(volname, verify_mode)
+        ok, detail, cause = verify_volume_copy(volname, target, verify_mode)
         dst_fp = dir_fingerprint(target, verify_mode)
-        if not src_fp or src_fp != dst_fp:
+        if verify_mode != "none" and (not ok or not dst_fp):
             shutil.rmtree(target, ignore_errors=True)
             compose("-f", compose_file, "start", ci.service, cwd=app_dir)
             ledger_add({**entry, "state": "FAILED_VERIFY"})
             return report_problem(
                 f"verification failed for volume '{volname}' — rolled back",
-                fields=[("source fingerprint", src_fp or "(unreadable)"),
+                fields=[("method", verify_mode),
+                        ("detail", detail or "(no detail)"),
                         ("copy fingerprint", dst_fp or "(unreadable)"),
                         ("volume", volname), ("bind dir", target)],
-                cause=("the helper image could not read the volume"
-                       if not src_fp else
-                       "the copy is not byte-identical to the source"),
+                cause=cause or "the copy is not byte-identical to the source",
                 fixes=[f"docker pull {ALPINE_IMAGE}   # if the helper image is missing",
                        f"docker volume inspect {volname}",
                        "the original volume was never modified; re-run when the copy is clean"],
                 notes=[f"service '{ci.service}' was restarted on the original volume",
                        "the failed bind dir was deleted"])
 
-        print(f"  {C.GRN}verified {verify_mode}: {src_fp}{C.R}")
+        print(f"  {C.GRN}verified {verify_mode}: "
+              f"{dst_fp or 'skipped (verify=none)'}{C.R}")
 
         # 4. ownership: cp -a already preserved uid/gid; only DB engines get a
         #    belt-and-braces chown to the image's expected uid/gid.
@@ -3866,7 +4172,7 @@ def cmd_migrate_vol(args, ctx, apps):
 
         entry.update({"state": "MIGRATED", "compose_bak": bak,
                       "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                      "fingerprint": src_fp})
+                      "fingerprint": dst_fp})
         ledger_add(entry)
         results.append(volname)
         print(f"{C.GRN}done: {ci.name} now bind-mounts {target}{C.R}")
@@ -5434,7 +5740,12 @@ def check_git_remote(app: AppInfo) -> bool:
 # =============================================================================
 
 BUNDLE_FORMAT = "inventory-bundle"
-BUNDLE_VERSION = 1
+BUNDLE_VERSION = 2
+BUNDLE_LAYOUT = 2
+# How payload checksums are computed. v1 bundles (no marker) used a raw tar
+# stream whose member order depended on the source filesystem; v2 uses a
+# sorted, metadata-stable tree fingerprint (dir_fingerprint).
+BUNDLE_FINGERPRINT = "tree-v2"
 BUNDLE_VERIFY_CHOICES = ["hash", "size", "none"]
 # service-dir files worth path rewriting on import (never touch binaries)
 REWRITE_SUFFIXES = (".yml", ".yaml", ".env", ".caddy", ".conf", ".json", ".toml", ".ini")
@@ -5458,8 +5769,7 @@ def copy_any(src: str, dst: str) -> bool:
 
 
 def path_fingerprint(path: str, mode: str) -> Optional[str]:
-    """Tree fingerprint for a dir (in alpine, host perms don't matter);
-    file sha/size for a single-file bind mount."""
+    """Fingerprint a directory tree or a single-file bind mount."""
     if mode == "none":
         return None
     if os.path.isdir(path):
@@ -5471,14 +5781,7 @@ def path_fingerprint(path: str, mode: str) -> Optional[str]:
             return f"1 file {os.path.getsize(path)}"
         except OSError:
             return None
-    try:
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return None
+    return file_sha256(path)
 
 
 def file_sha256(path: str) -> Optional[str]:
@@ -5516,6 +5819,18 @@ def validate_manifest(m: Any) -> List[str]:
         problems.append("bundle version is missing or invalid")
     if ver > BUNDLE_VERSION:
         problems.append(f"bundle version {ver} is newer than this tool ({BUNDLE_VERSION})")
+    try:
+        layout = int(m.get("layout") or 1)
+    except (TypeError, ValueError):
+        layout = 0
+    if layout < 1 or layout > BUNDLE_LAYOUT:
+        problems.append(f"unsupported bundle data layout: {m.get('layout')!r}")
+    fp = m.get("fingerprint")
+    if fp not in (None, "", BUNDLE_FINGERPRINT):
+        problems.append(f"unknown payload checksum algorithm: {fp!r}")
+    if ver >= 2 and (layout != BUNDLE_LAYOUT or fp != BUNDLE_FINGERPRINT):
+        problems.append("a v2 bundle must declare layout 2 and the "
+                        f"{BUNDLE_FINGERPRINT} fingerprint")
     if not m.get("app"):
         problems.append("manifest has no app name")
     cf = m.get("compose_file")
@@ -5537,6 +5852,9 @@ def validate_manifest(m: Any) -> List[str]:
             if not isinstance(v, dict) or not is_safe_rel(str(v.get("bundle") or "")):
                 problems.append(f"containers[{i}] has an unsafe volume path: "
                                 f"{(v or {}).get('bundle')!r}")
+            key = (v or {}).get("key") if isinstance(v, dict) else None
+            if key and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(key)):
+                problems.append(f"containers[{i}] has an unsafe volume key: {key!r}")
     for e in m.get("caddy") or []:
         if not isinstance(e, dict) or not is_safe_rel(str(e.get("bundle") or "")):
             problems.append(f"caddy entry has an unsafe bundle path: "
@@ -5552,19 +5870,19 @@ def read_bundle_manifest(bundle: str) -> Tuple[Optional[Dict[str, Any]], List[st
         with tarfile.open(bundle, "r:gz") as t:
             found = None
             used_legacy = False
-            for name, legacy in ((BUNDLE_MANIFEST, False),
-                                 (BUNDLE_MANIFEST_LEGACY, True)):
-                for cand in (name, "./" + name):
-                    try:
-                        f = t.extractfile(cand)
-                    except KeyError:
-                        f = None
-                    if f is not None:
-                        found = f.read().decode("utf-8", "replace")
-                        used_legacy = legacy
-                        break
-                if found is not None:
-                    break
+            # New bundles put the manifest first, so this loop stops after the
+            # first member. Old bundles put it last; the read is moved to a
+            # worker in the TUI.
+            for member in t:
+                name = posixpath.normpath(member.name.replace("\\", "/"))
+                if name not in (BUNDLE_MANIFEST, BUNDLE_MANIFEST_LEGACY):
+                    continue
+                f = t.extractfile(member)
+                if f is None:
+                    continue
+                found = f.read().decode("utf-8", "replace")
+                used_legacy = name == BUNDLE_MANIFEST_LEGACY
+                break
             if found is None:
                 return None, [f"no {BUNDLE_MANIFEST} in the bundle "
                               f"(legacy {BUNDLE_MANIFEST_LEGACY} is also accepted)"], False
@@ -5586,9 +5904,54 @@ def _manifest_paths(m: Dict[str, Any]) -> List[str]:
     return paths
 
 
+def bundle_layout(m: Dict[str, Any]) -> int:
+    try:
+        return int(m.get("layout") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _bundle_bind_special(m: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """A bind the issue detector would NOT treat as app data.
+
+    New exports mark `special_binds: data-only` and never include these, so
+    this is a defensive check for hand-made/older bundles: plumbing paths are
+    always left alone; read-only, single-file/device (and target-socket)
+    config mounts are left alone for data-only bundles. Older v1 bundles keep
+    the legacy behavior so they still deliver the files they carried.
+    """
+    orig = str(b.get("orig") or "")
+    target = str(b.get("target") or "")
+    if orig and is_plumbing_bind(orig, target):
+        return True
+    if m.get("special_binds") != "data-only":
+        return False
+    rw = bool(b.get("rw", True))
+    kind = str(b.get("kind") or "dir")
+    if not rw or kind == "file":
+        return True
+    return bool(orig and is_special_bind(orig, target, rw))
+
+
+def _bundle_ctr_name(m: Dict[str, Any], name: str, raw: Any) -> str:
+    """Container/service directory for a restored app, honouring --rename."""
+    ctr = _arcsafe(str(raw or "")) or "ctr"
+    old = str(m.get("app") or "")
+    if name != old and old and ctr.startswith(old + "_"):
+        ctr = name + "_" + ctr[len(old) + 1:]
+    return ctr
+
+
 def bundle_targets(m: Dict[str, Any], name: str, service_root: str,
                    data_root: str) -> Tuple[str, Dict[str, str]]:
-    """(service dir, {bundle-relative path: absolute target}) — pure."""
+    """(service dir, {bundle-relative path: absolute target}) — pure.
+
+    v2 bundles store `data/<container>/<dir|volume>`; the target is
+    `<data_root>/<app>/<container>/<dir|volume>` — exactly the same shape,
+    so every container may have its own "data" without a collision.
+    v1 bundles are still accepted; their flat `data/<name>` layout is mapped
+    to the same target shape, with a deterministic `-2` suffix on collisions.
+    """
     for rel in _manifest_paths(m):
         if rel and not is_safe_rel(rel):
             raise ToolError(
@@ -5598,39 +5961,83 @@ def bundle_targets(m: Dict[str, Any], name: str, service_root: str,
                 fixes=["delete this bundle; re-create it with this tool",
                        "do not import bundles from untrusted sources"])
     svc = os.path.join(service_root, name)
+    layout = bundle_layout(m)
     dsts: Dict[str, str] = {}
+
+    def assign(rel: str, dst: str) -> None:
+        if not rel or rel in dsts:
+            return
+        candidate = dst
+        n = 2
+        while candidate in dsts.values():
+            candidate = f"{dst}-{n}"
+            n += 1
+        dsts[rel] = candidate
+
     for c in m.get("containers") or []:
-        ctr = _arcsafe(c.get("name") or c.get("service") or "ctr")
-        old = m.get("app") or ""
-        # --rename: data dirs follow the new container name, so the compose
-        # rewrite below and the volumes:\n entry lookups stay consistent
-        if name != old and old and ctr.startswith(old + "_"):
-            ctr = name + "_" + ctr[len(old) + 1:]
         for b in c.get("binds") or []:
-            rel = b.get("bundle") or ""
+            rel = str(b.get("bundle") or "")
+            if not rel:
+                continue
+            if _bundle_bind_special(m, b):
+                continue
+            if layout >= 2:
+                parts = [p for p in rel.replace("\\", "/").split("/") if p]
+                if len(parts) >= 3 and parts[0] == "data":
+                    assign(rel, os.path.join(data_root, name,
+                                             _bundle_ctr_name(m, name, parts[1]),
+                                             *parts[2:]))
+                    continue
             base = os.path.basename((b.get("orig") or "").rstrip("/")) or "data"
-            if rel:
-                dsts[rel] = os.path.join(data_root, name, ctr, _arcsafe(base))
+            assign(rel, os.path.join(data_root, name,
+                                     _bundle_ctr_name(m, name,
+                                                      c.get("name") or c.get("service")),
+                                     _arcsafe(base)))
         for v in c.get("volumes") or []:
-            rel = v.get("bundle") or ""
-            if rel:
-                dsts[rel] = os.path.join(data_root, name, ctr, _arcsafe(v.get("name") or "vol"))
+            rel = str(v.get("bundle") or "")
+            if not rel:
+                continue
+            if layout >= 2:
+                parts = [p for p in rel.replace("\\", "/").split("/") if p]
+                if len(parts) >= 3 and parts[0] == "data":
+                    assign(rel, os.path.join(data_root, name,
+                                             _bundle_ctr_name(m, name, parts[1]),
+                                             *parts[2:]))
+                    continue
+            assign(rel, os.path.join(data_root, name,
+                                     _bundle_ctr_name(m, name,
+                                                      c.get("name") or c.get("service")),
+                                     _arcsafe(v.get("name") or "vol")))
     return svc, dsts
 
 
 def bundle_rewrite_map(m: Dict[str, Any], name: str, service_root: str,
                        data_root: str) -> Dict[str, str]:
-    """Old absolute path on the source -> new absolute path on this host."""
+    """Old source path -> new absolute path on this host.
+
+    Includes the relative spellings (`./data`, `../data`) of binds that lived
+    inside the old service directory: export moves that data to
+    `<data_root>/<app>/<container>/<dir>`, so leaving `./data` in compose
+    would point the restored app at a deleted directory.
+    """
     svc_dst, dsts = bundle_targets(m, name, service_root, data_root)
     rw: Dict[str, str] = {}
+    old_svc = str(m.get("service_root") or "").rstrip("/")
     for c in m.get("containers") or []:
         for b in c.get("binds") or []:
             dst = dsts.get(b.get("bundle") or "")
-            if dst and b.get("orig"):
-                rw[b["orig"].rstrip("/")] = dst
-    old_svc = m.get("service_root")
+            orig = str(b.get("orig") or "").rstrip("/")
+            if not dst or not orig:
+                continue
+            rw[orig] = dst
+            if old_svc and orig.startswith(old_svc + os.sep):
+                rel = os.path.relpath(orig, old_svc).replace(os.sep, "/")
+                if rel and rel != ".":
+                    # `../data` is already an unambiguous path; `data` alone
+                    # would be a named volume, so only the `./` form is safe.
+                    rw[rel if rel.startswith("..") else "./" + rel] = dst
     if old_svc:
-        rw[old_svc.rstrip("/")] = svc_dst
+        rw[old_svc] = svc_dst
     return rw
 
 
@@ -5749,38 +6156,116 @@ def cmd_export(args, ctx, apps):
         out_dir, f"bundle-{_arcsafe(app.name)}-{time.strftime('%Y%m%d-%H%M')}.tar.gz")
 
     binds: List[Tuple[ContainerInfo, str, str]] = []
-    vols: List[Tuple[ContainerInfo, str, str]] = []
+    vols: List[Tuple[ContainerInfo, str, str, Optional[str]]] = []
+    skipped: List[Dict[str, str]] = []
+
+    def _skip(kind: str, ci: ContainerInfo, source: str, target: str,
+              reason: str) -> None:
+        skipped.append({"kind": kind,
+                        "container": ci.name or ci.service or "",
+                        "source": source, "target": target or "",
+                        "reason": reason})
+
+    def _volume_key(service: str, target: str) -> Optional[str]:
+        """The compose top-level key for a named-volume mount (e.g. `data`)."""
+        for entry in ((app.compose_services.get(service) or {}).get("volumes") or []):
+            if (entry.get("type") == "volume"
+                    and str(entry.get("target") or "") == target):
+                return str(entry.get("source") or "") or None
+        return None
+
     for ci in app.containers:
         for host, target in ci.bind_mounts:
-            if is_plumbing_bind(host, target):
+            rw = bool(ci.bind_rw.get(host, True))
+            reason = bind_skip_reason(host, target, rw)
+            if reason:
+                _skip("bind", ci, host, target, reason)
                 continue
             if not os.path.exists(host):
+                _skip("bind", ci, host, target, "source path is missing")
                 eprint(f"{C.YEL}skip missing mount {host} ({ci.name}){C.R}")
                 continue
             binds.append((ci, host, target))
         for vol, target in ci.named_volumes:
-            vols.append((ci, vol, target))
+            vols.append((ci, vol, target, _volume_key(ci.service, target)))
 
-    # one copy per host path / volume, shared by every container that mounts it
-    used = set()
+    # Compose is the truth for services that have no container right now
+    # (`docker compose down`, never started). Inspect is the truth for live
+    # containers. Without this, an export of a stopped project carried the
+    # compose file but silently no data.
+    live_services = {ci.service for ci in app.containers}
+    extra_containers: List[ContainerInfo] = []
+    for svc, spec in (app.compose_services or {}).items():
+        if svc in live_services:
+            continue
+        spec = spec or {}
+        ctr_name = (_arcsafe(str(spec.get("container_name") or ""))
+                    or _arcsafe(svc) or "ctr")
+        ci = ContainerInfo(name=ctr_name, service=svc,
+                           image=str(spec.get("image") or ""),
+                           state="compose", status_text="compose")
+        found = False
+        for entry in spec.get("volumes") or []:
+            typ = entry.get("type")
+            target = str(entry.get("target") or "")
+            if typ == "bind":
+                host = str(entry.get("source") or "")
+                if host and not os.path.isabs(host):
+                    host = os.path.abspath(os.path.join(app.service_root or ".", host))
+                rw = not bool(entry.get("read_only"))
+                reason = bind_skip_reason(host, target, rw)
+                if reason:
+                    _skip("bind", ci, host, target, reason)
+                    continue
+                if not os.path.exists(host):
+                    _skip("bind", ci, host, target, "source path is missing")
+                    eprint(f"{C.YEL}skip missing mount {host} ({svc}){C.R}")
+                    continue
+                binds.append((ci, host, target))
+                found = True
+            elif typ == "volume":
+                key = str(entry.get("source") or "") or None
+                eff = str(((app.compose_volumes.get(key or "") or {}).get("name"))
+                          or key or "")
+                if not eff:
+                    _skip("volume", ci, "", target,
+                          "anonymous volume has no name without a container")
+                    continue
+                if docker("volume", "inspect", eff).returncode != 0:
+                    _skip("volume", ci, eff, target, "docker volume does not exist")
+                    eprint(f"{C.YEL}skip missing volume {eff} ({svc}){C.R}")
+                    continue
+                vols.append((ci, eff, target, key))
+                found = True
+        if found:
+            extra_containers.append(ci)
+    export_containers = list(app.containers) + extra_containers
 
-    def place(base: str) -> str:
-        rel = f"data/{_arcsafe(base)}"
+    # One copy per host path / volume, shared by every container that mounts
+    # it. The bundle path is `data/<container>/<dir|volume>` so a second
+    # container's "data" directory can never overwrite the first.
+    used: set = set()
+
+    def place(ci: ContainerInfo, base: str) -> str:
+        ctr = _arcsafe(ci.name or ci.service) or "ctr"
+        base = _arcsafe(base) or "data"
+        rel = f"data/{ctr}/{base}"
         i = 2
         while rel in used:
-            rel = f"data/{_arcsafe(base)}-{i}"
+            rel = f"data/{ctr}/{base}-{i}"
             i += 1
         used.add(rel)
         return rel
 
     bind_rel: Dict[str, str] = {}
-    for _ci, host, _t in binds:
+    for ci, host, _t in binds:
         if host not in bind_rel:
-            bind_rel[host] = place(os.path.basename(host.rstrip("/")) or "data")
+            bind_rel[host] = place(
+                ci, os.path.basename(host.rstrip("/")) or "data")
     vol_rel: Dict[str, str] = {}
-    for _ci, vol, _t in vols:
+    for ci, vol, _t, _k in vols:
         if vol not in vol_rel:
-            vol_rel[vol] = place(vol)
+            vol_rel[vol] = place(ci, vol)
 
     def _sz(p: str) -> int:
         return du_size(p) if os.path.isdir(p) else (os.path.getsize(p) if os.path.exists(p) else 0)
@@ -5815,6 +6300,14 @@ def cmd_export(args, ctx, apps):
         print(f"data:     {h} -> {rel}  ({human_size(_sz(h))})")
     for v, rel in vol_rel.items():
         print(f"volume:   {v} -> {rel}  ({size_str(vsz.get(v, -1))})")
+    if skipped:
+        print(f"{C.YEL}not bundled:{C.R} {len(skipped)} mount(s) — "
+              f"see the manifest's `skipped` list")
+        for s in skipped[:8]:
+            print(f"  - {s['kind']} {s['source'] or s['target']} "
+                  f"({s['container']}): {s['reason']}")
+        if len(skipped) > 8:
+            print(f"  … and {len(skipped) - 8} more")
     print(f"caddy:    {', '.join(app.caddy_site_files) or '(none found)'}")
     print(f"bundle:   {bundle}")
     if args.dry_run:
@@ -5899,17 +6392,19 @@ def cmd_export(args, ctx, apps):
                                 fields=[("volume", vol), ("to", dst)],
                                 fixes=[f"docker volume inspect {vol}",
                                        f"df -h {shq(out_dir)}"])
-            src_fp = volume_fingerprint(vol, verify)
+            ok, detail, cause = verify_volume_copy(vol, dst, verify)
             dst_fp = dir_fingerprint(dst, verify)
-            if verify != "none" and (not src_fp or src_fp != dst_fp):
+            if verify != "none" and (not ok or not dst_fp):
                 raise ToolError(
                     f"volume {vol} does not match its copy",
-                    fields=[("source", src_fp or "(unreadable)"),
-                            ("copy", dst_fp or "(unreadable)")],
-                    cause="the volume is still being written to, or the helper image failed",
+                    fields=[("method", verify),
+                            ("detail", detail or "(no detail)"),
+                            ("copy fingerprint", dst_fp or "(unreadable)")],
+                    cause=cause or "the volume is still being written to, "
+                                   "or the helper image failed",
                     fixes=["re-run with --stop for a frozen snapshot",
                            f"docker pull {ALPINE_IMAGE}"])
-            checksums[rel] = src_fp
+            checksums[rel] = dst_fp
 
         checksums["service"] = path_fingerprint(svc_stage, verify)
 
@@ -5940,18 +6435,25 @@ def cmd_export(args, ctx, apps):
             caddy_entries.append({"orig": cf, "bundle": rel, "inline": inline})
 
         containers = []
-        for ci in app.containers:
+        for ci in export_containers:
             containers.append({
                 "name": ci.name, "service": ci.service, "image": ci.image,
                 "db_engine": ci.db_engine,
-                "binds": [{"orig": h, "target": t, "bundle": bind_rel[h]}
+                "binds": [{"orig": h, "target": t, "bundle": bind_rel[h],
+                           "rw": bool(getattr(c2, "bind_rw", {}).get(h, True)),
+                           "kind": ("file" if (os.path.exists(h)
+                                               and not os.path.isdir(h)) else "dir")}
                           for c2, h, t in binds if c2 is ci],
-                "volumes": [{"name": v, "target": t, "bundle": vol_rel[v]}
-                            for c2, v, t in vols if c2 is ci],
+                "volumes": [{"name": v, "target": t, "bundle": vol_rel[v],
+                             "key": k}
+                            for c2, v, t, k in vols if c2 is ci],
             })
 
         manifest = {
             "format": BUNDLE_FORMAT, "version": BUNDLE_VERSION,
+            "layout": BUNDLE_LAYOUT,
+            "fingerprint": BUNDLE_FINGERPRINT,
+            "special_binds": "data-only",
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "host": socket.gethostname(),
             "app": app.name,
@@ -5961,6 +6463,7 @@ def cmd_export(args, ctx, apps):
             "caddy_inline": app.caddy_inline,
             "caddy": caddy_entries,
             "containers": containers,
+            "skipped": skipped,
             "verify": verify,
             "env_included": not args.no_env,
             "checksums": checksums,
@@ -5969,18 +6472,24 @@ def cmd_export(args, ctx, apps):
                      "remote": display_url(gi.get("remote") or ""),
                      "included": with_git} if gi else None),
         }
+        manifest_path = os.path.join(stage, BUNDLE_MANIFEST)
         try:
-            write_text_file(os.path.join(stage, BUNDLE_MANIFEST),
-                            json.dumps(manifest, indent=2))
+            write_text_file(manifest_path, json.dumps(manifest, indent=2))
         except OSError as e:
             raise ToolError("cannot write the bundle manifest",
-                            fields=[("path", os.path.join(stage, BUNDLE_MANIFEST)),
+                            fields=[("path", manifest_path),
                                     ("error", getattr(e, "strerror", str(e)))],
                             fixes=[f"df -h {shq(out_dir)}"])
         print(f"packing {bundle} ...")
         try:
             with tarfile.open(bundle, "w:gz") as t:
-                t.add(stage, arcname=".")
+                # Manifest first: the picker can describe a multi-GB bundle
+                # without decompressing the whole payload.
+                t.add(manifest_path, arcname=BUNDLE_MANIFEST, recursive=False)
+                for sub in ("caddy", "data", "service"):
+                    sub_path = os.path.join(stage, sub)
+                    if os.path.isdir(sub_path):
+                        t.add(sub_path, arcname=sub)
         except (OSError, tarfile.TarError) as e:
             raise ToolError("cannot write the bundle archive",
                             fields=[("path", bundle),
@@ -6027,7 +6536,7 @@ def cmd_export(args, ctx, apps):
     if not args.no_env:
         print(f"{C.YEL}note: the bundle contains .env (secrets). Keep it chmod 600, "
               f"never commit it.{C.R}")
-    print(f"{C.DIM}restore on the new host: {PROG} import {os.path.basename(bundle)}{C.R}")
+    print(f"{C.DIM}import on the new host: {PROG} import {os.path.basename(bundle)}{C.R}")
     if gi and not with_git:
         print(f"{C.DIM}git: .git/ was excluded; the new host can restore it with:{C.R}")
         print(f"  {C.DIM}git init && git remote add origin "
@@ -6086,7 +6595,7 @@ def discover_bundles(paths: Optional[List[str]] = None,
 
 def _print_bundles(candidates: List[Dict[str, Any]], dirs: List[str],
                    wanted: str = "") -> None:
-    print(f"\n{C.B}Which bundle do you want to restore?{C.R}")
+    print(f"\n{C.B}Which bundle do you want to import?{C.R}")
     if wanted:
         print(f"  you gave : {wanted}")
     print(f"  looked in: {', '.join(dirs) or '(none)'}")
@@ -6249,6 +6758,16 @@ def cmd_import(args, ctx, apps):
     print(f"service:  {svc_dst}")
     for rel, dst in data_dsts.items():
         print(f"data:     {rel} -> {dst}")
+    left_alone = []
+    for c in m.get("containers") or []:
+        for b in c.get("binds") or []:
+            if _bundle_bind_special(m, b):
+                left_alone.append(f"{b.get('orig') or '?'} -> "
+                                  f"{b.get('target') or '?'}")
+    if left_alone:
+        print(f"{C.DIM}left alone (config/plumbing, not imported): "
+              f"{'; '.join(left_alone[:6])}"
+              f"{' …' if len(left_alone) > 6 else ''}{C.R}")
     if m.get("domains"):
         print(f"domains:  {', '.join(m['domains'])}")
     for ent, dst in caddy_plan:
@@ -6262,7 +6781,7 @@ def cmd_import(args, ctx, apps):
         report_problem(
             "preflight failed — nothing was changed",
             fields=[("bundle", bundle), ("app", name)],
-            cause="the target layout is not safe to restore into",
+            cause="the target layout is not safe to import into",
             notes=blockers,
             fixes=[f"{PROG} import {shq(bundle)} --rename <another-name> --dry-run",
                    f"ls -la {shq(svc_dst)}",
@@ -6272,8 +6791,8 @@ def cmd_import(args, ctx, apps):
         print(f"{C.DIM}DRY RUN: would extract, verify ({m.get('verify') or 'hash'}), "
               f"rewrite paths and place the files. Nothing was written.{C.R}")
         return 0
-    if not confirm(f"Restore {name} here?", default=True, yes=args.yes):
-        print(f"{C.YEL}aborted: nothing was restored "
+    if not confirm(f"Import {name} here?", default=True, yes=args.yes):
+        print(f"{C.YEL}aborted: nothing was imported "
               f"(pass --yes for non-interactive){C.R}")
         return 0
 
@@ -6310,13 +6829,23 @@ def cmd_import(args, ctx, apps):
         extract_bundle(bundle, tmp)
 
         # verify the payload against the manifest before anything lands in /opt
-        bad = []
+        verify_mode = m.get("verify") or "hash"
+        algo = str(m.get("fingerprint") or "")
+        bad: List[str] = []
+        legacy_bad: List[str] = []
         for rel, fp in (m.get("checksums") or {}).items():
-            if not fp:
+            if not fp or verify_mode == "none":
                 continue
-            got = path_fingerprint(os.path.join(tmp, rel), m.get("verify") or "hash")
+            src = os.path.join(tmp, rel)
+            if algo == BUNDLE_FINGERPRINT:
+                got = path_fingerprint(src, verify_mode)
+            else:
+                # v1 bundles stored a raw-tar checksum, which depends on
+                # filesystem readdir order. Try it, but never call a valid
+                # bundle corrupt because of member order.
+                got = legacy_path_fingerprint(src, verify_mode)
             if not got or got != fp:
-                bad.append(rel)
+                (bad if algo == BUNDLE_FINGERPRINT else legacy_bad).append(rel)
         if bad:
             raise ToolError(
                 "the bundle payload does not match its manifest",
@@ -6324,8 +6853,20 @@ def cmd_import(args, ctx, apps):
                 cause="the file was corrupted in transit, or edited after export",
                 fixes=["copy the bundle again (compare its sha256)",
                        f"sha256sum {shq(bundle)}"])
-        if (m.get("verify") or "hash") != "none":
-            print(f"{C.GRN}verified payload ({m.get('verify')}){C.R}")
+        if legacy_bad:
+            notes.append(
+                "legacy bundle checksum is order-sensitive and did not match "
+                f"for {len(legacy_bad)} payload(s); the archive itself is intact. "
+                "Re-export with this version for strict verification.")
+            print(f"{C.YEL}note: legacy checksum order differs for "
+                  f"{', '.join(legacy_bad[:4])} — continuing; re-export with "
+                  f"this version for a strict check{C.R}")
+        if verify_mode != "none":
+            if legacy_bad:
+                print(f"{C.YEL}verified payload by archive integrity "
+                      f"(legacy checksum order differs){C.R}")
+            else:
+                print(f"{C.GRN}verified payload ({verify_mode}){C.R}")
 
         try:
             os.makedirs(os.path.dirname(svc_dst), exist_ok=True)
@@ -6377,7 +6918,8 @@ def cmd_import(args, ctx, apps):
                         continue
                     if not edit_compose_bindmount(
                             compose_dst, c.get("service") or "", v.get("target") or "",
-                            v.get("name") or "", dst, yes=args.yes, dry_run=False):
+                            v.get("name") or "", dst, yes=args.yes, dry_run=False,
+                            vol_key=v.get("key"), project=m.get("app") or name):
                         raise ToolError(
                             f"cannot rewrite volume '{v.get('name')}' in the restored compose",
                             fields=[("compose", compose_dst),
@@ -6468,7 +7010,7 @@ def cmd_import(args, ctx, apps):
                 "service_dir": svc_dst, "compose_file": compose_dst,
                 "state": "IMPORTED", "finished": time.strftime("%Y-%m-%dT%H:%M:%S")})
 
-    print(f"{C.GRN}restored {name}{C.R}")
+    print(f"{C.GRN}imported {name}{C.R}")
     for n in notes:
         print(f"  {C.DIM}{n}{C.R}")
     if args.start and not os.path.isfile(compose_dst):
@@ -6476,13 +7018,13 @@ def cmd_import(args, ctx, apps):
             "the bundle has no compose file at the expected path — cannot --start",
             fields=[("compose", compose_dst), ("bundle", bundle)],
             fixes=["inspect the bundle: tar tzf <bundle> | grep -i compose",
-                   "restore without --start and fix the layout by hand"])
+                   "import without --start and fix the layout by hand"])
     if args.start and os.path.isfile(compose_dst):
         print("starting ...")
         p = compose("-f", compose_dst, "up", "-d", cwd=svc_dst)
         if p.returncode != 0:
             return report_problem(
-                f"'{name}' was restored but did not start",
+                f"'{name}' was imported but did not start",
                 fields=[("compose", compose_dst),
                         ("error", first_line(p.stderr) or f"exit {p.returncode}")],
                 fixes=[f"docker compose -f {shq(compose_dst)} config",
@@ -6812,10 +7354,13 @@ REPAIR (guided, preview-first)
   add-network     inspect caddy_net first, then declare it in compose
   rename          rename a service/container and update caddy upstreams
 
-BACKUP / RESTORE (across hosts)
+EXPORT / IMPORT (across hosts)
   export <app> -o DIR    one .tar.gz with compose, data, caddy site and manifest
-  import [file|folder]   restore it; if you omit the file (or give a folder) it
-                         lists the bundles it found and lets you pick one
+                         (data is keyed app/container/dir or volume)
+  import [file|folder]   import it; if you omit the file (or give a folder) it
+                         lists the bundles it found and lets you pick one.
+                         Data lands in /opt/dockdata/<app>/<container>/<dir>
+                         and the compose paths are rewritten to match
 
 HOW TO READ THE OUTPUT
   problem cards say exactly what was tried, what happened, the likely cause,
@@ -6844,7 +7389,7 @@ def build_parser():
   fix      Guided repair loop (preview first): named volumes -> normal folders,
            missing shared network, non-standard paths, SQLite location.
   move     Put one app (compose folder + data) in the standard layout.
-  import   Restore a bundle made by export (pick one from a folder or a list).
+  import   Import a bundle made by export (pick one from a folder or a list).
   export   Pack one app (compose + data + caddy) into one .tar.gz for another host.
   migrate-vol  Copy a named Docker volume into a bind-mount folder, verify it,
                switch compose, keep the old volume as a backup. migrate-db is an alias.
@@ -6945,11 +7490,11 @@ GLOBAL FLAGS
     p.add_argument("--with-git", dest="with_git", action="store_true",
                    help="include .git/ (default: excluded; tokens may live in .git/config)")
 
-    p = sp.add_parser("import", help="restore a bundle into the standard layout")
+    p = sp.add_parser("import", help="import a bundle into the standard layout")
     p.add_argument("bundle", nargs="?", default=None,
                    help="bundle .tar.gz file, OR a folder that contains bundles; "
                         "omit it to pick from the usual folders")
-    p.add_argument("--rename", default=None, help="restore under a different app name")
+    p.add_argument("--rename", default=None, help="import under a different app name")
     p.add_argument("--service-root", dest="service_root", default=None,
                    help=f"default: {STD_SERVICE_ROOT}")
     p.add_argument("--data-root", dest="data_root", default=None,

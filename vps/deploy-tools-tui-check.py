@@ -21,6 +21,7 @@ import sys
 import tarfile
 import time
 import uuid
+from typing import List
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(HERE, ".tui-libs")
@@ -171,8 +172,12 @@ async def click(pilot, app, selector):
     deadline = time.time() + 4
     while time.time() < deadline:
         if _has(app.screen, selector):
-            await pilot.click(selector)
-            return
+            widget = app.screen.query_one(selector)
+            region = getattr(widget, "region", None)
+            if region is not None and region.width > 0 and region.height > 0:
+                await pilot.pause(0.02)
+                await pilot.click(selector)
+                return
         await pilot.pause(0.05)
     await pilot.click(selector)
 
@@ -192,6 +197,7 @@ def bundle_file(tmp: str, app_name: str = "shop") -> str:
         f.write("shop.example.com {\n  reverse_proxy shop_fe_prod:80\n}\n")
     manifest = {
         "format": core.BUNDLE_FORMAT, "version": core.BUNDLE_VERSION,
+        "layout": core.BUNDLE_LAYOUT, "fingerprint": core.BUNDLE_FINGERPRINT,
         "app": app_name, "service_root": "/old/" + app_name,
         "compose_file": "compose.yml", "domains": ["shop.example.com"],
         "verify": "none", "env_included": True, "containers": [],
@@ -271,11 +277,11 @@ async def test_app():
 
         filt = app.query_one("#filter", tui.Input)
         filt.value = "blog"
-        await pilot.pause(0.1)
-        check("filter narrows", table.row_count == 1, table.row_count)
+        check("filter narrows", await wait_for(pilot, lambda: table.row_count == 1),
+              table.row_count)
         filt.value = ""
-        await pilot.pause(0.1)
-        check("filter clears", table.row_count == 3, table.row_count)
+        check("filter clears", await wait_for(pilot, lambda: table.row_count == 3),
+              table.row_count)
 
         app.action_toggle_problems()
         await pilot.pause(0.1)
@@ -564,6 +570,66 @@ def test_speed_paths():
 
     asyncio.run(run_case())
 
+    async def run_manifest_case():
+        app = tui.InventoryApp(
+            loader=lambda c, e, g: snap(), runner=runner,
+            config=dict(core.CONFIG_DEFAULTS),
+            config_path=os.path.join(TMPROOT, "config.json"),
+            no_audit=True)
+        bundle = bundle_file(mkdtemp())
+        texts: List[str] = []
+        old_info_text = tui.ImportScreen._info_text
+
+        def spy_info_text(self, text):
+            texts.append(str(text))
+            return old_info_text(self, text)
+
+        tui.ImportScreen._info_text = spy_info_text
+        async with app.run_test(size=(120, 40)) as pilot:
+            await wait_for(pilot, lambda: app.snapshot is not None)
+            old_discover = core.discover_bundles
+            old_manifest = core.read_bundle_manifest
+            core.discover_bundles = lambda *a, **k: [{
+                "path": bundle, "name": os.path.basename(bundle),
+                "app": "shop", "size": 123, "mtime": time.time()}]
+
+            def slow_manifest(path):
+                time.sleep(1.2)
+                return old_manifest(path)
+
+            core.read_bundle_manifest = slow_manifest
+            try:
+                started = time.time()
+                app.action_import_()
+                opened = await wait_for(
+                    pilot, lambda: isinstance(app.screen, tui.ImportScreen))
+
+                def picked() -> bool:
+                    if not isinstance(app.screen, tui.ImportScreen):
+                        return False
+                    if not _has(app.screen, "#bundle"):
+                        return False
+                    return app.screen.query_one(
+                        "#bundle", tui.Input).value == bundle
+
+                picked_ok = await wait_for(pilot, picked)
+                took = time.time() - started
+                check("manifest read never blocks the import picker",
+                      opened and picked_ok and took < 1.5
+                      and any("Reading the bundle manifest" in t for t in texts),
+                      f"{took:.2f}s texts={texts[-3:]!r}")
+                await pilot.press("escape")
+                check("picker closes while the manifest is read",
+                      await wait_for(pilot, lambda: not isinstance(
+                          app.screen, tui.ImportScreen)))
+            finally:
+                core.discover_bundles = old_discover
+                core.read_bundle_manifest = old_manifest
+                tui.ImportScreen._info_text = old_info_text
+            await pilot.pause(1.3)
+
+    asyncio.run(run_manifest_case())
+
     # volume rows never compute sizes during the refresh
     vol_ci = core.ContainerInfo(name="c1", service="s", image="i",
                                 state="running", status_text="",
@@ -666,6 +732,175 @@ async def test_import_preview_keeps_keys():
               not isinstance(app.screen, tui.ImportScreen))
 
 
+async def test_recovery_prompts():
+    print("app: missing things ask the user instead of breaking/quitting")
+    runner = FakeRunner()
+    cfg_path = os.path.join(TMPROOT, "recovery-config.json")
+    health = {"ok": True, "server": "24.0.7", "compose": "2.24.5"}
+
+    # No apps found -> ask for a folder / settings / retry / continue.
+    empty = tui.Snapshot(
+        apps=[], issues=[], volumes=[],
+        ctx={"docker_health": health, "caddyfile": None,
+             "services_roots": ["/opt/docker"], "caddy_searched": []})
+    app = tui.InventoryApp(
+        loader=lambda c, e, g: empty, runner=runner,
+        config=dict(core.CONFIG_DEFAULTS), config_path=cfg_path,
+        no_audit=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        check("no apps asks the user",
+              await wait_for(pilot, lambda: isinstance(
+                  app.screen, tui.RecoveryScreen)))
+        check("no-apps prompt offers a folder and settings",
+              _has(app.screen, "#locate")
+              and _has(app.screen, "#recovery-path")
+              and _has(app.screen, "#settings"))
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: not isinstance(
+            app.screen, tui.RecoveryScreen))
+        app.action_refresh()
+        await pilot.pause(0.2)
+        check("no-apps prompt does not nag every refresh",
+              not isinstance(app.screen, tui.RecoveryScreen))
+
+    # Missing Caddyfile with apps -> ask; locating it applies immediately.
+    app_dir = mkdtemp()
+    with open(os.path.join(app_dir, "compose.yml"), "w") as f:
+        f.write("services:\n  web:\n    image: nginx:1.27\n")
+    caddy_dir = mkdtemp()
+    with open(os.path.join(caddy_dir, "Caddyfile"), "w") as f:
+        f.write(":80 { respond \"ok\" }\n")
+    shop = core.AppInfo(name="shop", service_root=app_dir,
+                        compose_file=os.path.join(app_dir, "compose.yml"),
+                        containers=[], state="STOPPED")
+
+    def caddy_loader(c, e, g):
+        return tui.Snapshot(
+            apps=[shop], issues=[], volumes=[],
+            ctx={"docker_health": health,
+                 "caddyfile": (os.path.join(c, "Caddyfile") if c else None),
+                 "caddy_searched": ["/opt/dockdata/caddy"]})
+
+    app2 = tui.InventoryApp(
+        loader=caddy_loader, runner=runner,
+        config=dict(core.CONFIG_DEFAULTS), config_path=cfg_path,
+        no_audit=True)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        check("missing Caddyfile asks the user",
+              await wait_for(pilot, lambda: isinstance(
+                  app2.screen, tui.RecoveryScreen)))
+        check("Caddy prompt has a path input",
+              _has(app2.screen, "#recovery-path")
+              and _has(app2.screen, "#locate"))
+        await pilot.pause(0.2)
+        app2.screen.query_one("#recovery-path", tui.Input).value = caddy_dir
+        await click(pilot, app2, "#locate")
+        check("located Caddy root is used immediately",
+              await wait_for(pilot, lambda: app2.caddy_root == caddy_dir))
+        check("Caddy prompt closes after locating it",
+              await wait_for(pilot, lambda: not isinstance(
+                  app2.screen, tui.RecoveryScreen)))
+        saved = {}
+        try:
+            with open(cfg_path) as f:
+                saved = json.load(f)
+        except Exception:  # noqa: BLE001
+            pass
+        check("located Caddy root is saved", saved.get("caddy_root") == caddy_dir,
+              saved)
+
+    # An app the inventory marked NO_COMPOSE asks where its files are.
+    gone = core.AppInfo(name="gone", service_root="/missing/gone",
+                        compose_file="/missing/gone/compose.yml",
+                        flags=["NO_COMPOSE"], state="UNKNOWN")
+    gone_snap = tui.Snapshot(
+        apps=[gone], issues=[], volumes=[],
+        ctx={"docker_health": health, "caddyfile": "/caddy/Caddyfile",
+             "services_roots": ["/missing"]})
+    app3 = tui.InventoryApp(
+        loader=lambda c, e, g: gone_snap, runner=runner,
+        config=dict(core.CONFIG_DEFAULTS), config_path=cfg_path,
+        no_audit=True)
+    async with app3.run_test(size=(120, 40)) as pilot:
+        check("missing compose asks the user",
+              await wait_for(pilot, lambda: isinstance(
+                  app3.screen, tui.RecoveryScreen)))
+        check("missing-compose prompt can locate a folder",
+              _has(app3.screen, "#locate")
+              and _has(app3.screen, "#recovery-path"))
+        await pilot.press("escape")
+        await wait_for(pilot, lambda: not isinstance(
+            app3.screen, tui.RecoveryScreen))
+
+
+async def test_lazy_tabs():
+    print("app: hidden detail tabs render when first opened")
+    app = tui.InventoryApp(
+        loader=lambda c, e, g: snap(), runner=FakeRunner(),
+        config=dict(core.CONFIG_DEFAULTS),
+        config_path=os.path.join(TMPROOT, "lazy-config.json"),
+        no_audit=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
+        app.selected_name = "shop"
+        app._populate_apps()
+        await pilot.pause(0.1)
+        containers = app.query_one("#containers", tui.DataTable)
+        check("hidden tab is not built on load", containers.row_count == 0,
+              containers.row_count)
+        app.query_one("#tabs", tui.TabbedContent).active = "tab-containers"
+        check("tab renders when activated",
+              await wait_for(pilot, lambda: containers.row_count == 1),
+              containers.row_count)
+
+
+async def test_large_inventory_speed():
+    print("app: large inventory hot paths stay O(1) per app")
+    N = 600
+    apps = []
+    issues = []
+    for i in range(N):
+        a = core.AppInfo(name=f"app{i}", service_root=f"/opt/docker/app{i}",
+                         compose_file=f"/opt/docker/app{i}/compose.yml",
+                         containers=[], state="RUNNING")
+        apps.append(a)
+        for j in range(40):
+            issues.append(core.Issue("warn", f"C{j}", a.name,
+                                     f"message {j}", f"fix {j}", ""))
+    snap = tui.Snapshot(
+        apps=apps, issues=issues, volumes=[],
+        ctx={"docker_health": {"ok": True}, "caddyfile": "/caddy/Caddyfile",
+             "services_roots": ["/opt/docker"]})
+    app = tui.InventoryApp(
+        loader=lambda c, e, g: snap, runner=FakeRunner(),
+        config=dict(core.CONFIG_DEFAULTS),
+        config_path=os.path.join(TMPROOT, "speed-config.json"),
+        no_audit=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
+        await pilot.pause(0.1)
+        started = time.perf_counter()
+        app._populate_apps()
+        took = time.perf_counter() - started
+        check("600 apps / 24k issues populate quickly", took < 1.0,
+              f"{took:.3f}s")
+        table = app.query_one("#apps", tui.DataTable)
+        check("all large-inventory rows present", table.row_count == N,
+              table.row_count)
+        # Incremental update: same order, one row's issue count changes.
+        more = list(issues) + [core.Issue("err", "NEW", "app0", "boom", "", "")]
+        snap2 = tui.Snapshot(
+            apps=apps, issues=more, volumes=[],
+            ctx={"docker_health": {"ok": True},
+                 "caddyfile": "/caddy/Caddyfile",
+                 "services_roots": ["/opt/docker"]})
+        app._refresh_ok(snap2, 0.0)
+        cell = table.get_row("app0")[3]
+        plain = getattr(cell, "plain", str(cell))
+        check("incremental row update shows the new issue count",
+              "1 ✘" in plain and "40 ⚠" in plain, plain)
+
+
 async def test_error_and_stale():
     print("app: error card and stale-on-failure")
     runner = FakeRunner()
@@ -707,6 +942,16 @@ async def test_error_and_stale():
         check("error state empty table",
               app2.query_one("#apps", tui.DataTable).row_count == 0)
         check("error state banner", app2.query_one("#banner", tui.Static).display)
+        check("startup failure asks the user",
+              await wait_for(pilot, lambda: isinstance(
+                  app2.screen, tui.RecoveryScreen)))
+        check("startup recovery offers retry/settings/quit",
+              _has(app2.screen, "#retry") and _has(app2.screen, "#settings")
+              and _has(app2.screen, "#quit"))
+        await pilot.press("escape")
+        check("startup recovery closes",
+              await wait_for(pilot, lambda: not isinstance(
+                  app2.screen, tui.RecoveryScreen)))
 
     print("app: tiny terminal shows a warning, not a crash")
     app3 = tui.InventoryApp(loader=lambda c, e, g: snap(), runner=runner,
@@ -739,6 +984,21 @@ def test_cli_runner():
           "Textual UI framework is not available" in (proc.stdout + proc.stderr),
           (proc.stdout + proc.stderr)[:200])
 
+    tmp = mkdtemp()
+    try:
+        lone = os.path.join(tmp, "deploy-tools-tui.py")
+        shutil.copy2(TUI_PATH, lone)
+        proc2 = subprocess.run(
+            [sys.executable, "-S", lone, "--version"],
+            capture_output=True, text=True, errors="replace", env=env,
+            timeout=30)
+        check("missing core exits with a card",
+              proc2.returncode == 2
+              and "deploy-tools.py not found" in (proc2.stdout + proc2.stderr),
+              (proc2.returncode, (proc2.stdout + proc2.stderr)[:200]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
 def main():
     if os.path.isdir(TMPROOT):
@@ -747,6 +1007,9 @@ def main():
     try:
         test_pure()
         asyncio.run(test_app())
+        asyncio.run(test_recovery_prompts())
+        asyncio.run(test_lazy_tabs())
+        asyncio.run(test_large_inventory_speed())
         tmp = mkdtemp()
         try:
             asyncio.run(test_import_flows(tmp))

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,18 +26,43 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE_PATH = os.path.join(HERE, "deploy-tools.py")
 
 
+def _can_prompt() -> bool:
+    return (sys.stdin.isatty() and sys.stdout.isatty()
+            and "--version" not in sys.argv)
+
+
 def _load_core():
-    if not os.path.isfile(CORE_PATH):
-        print(f"✘ deploy-tools.py not found next to this file: {CORE_PATH}", file=sys.stderr)
-        raise SystemExit(2)
-    spec = importlib.util.spec_from_file_location("deploy_tools_core", CORE_PATH)
+    global CORE_PATH
+    path = CORE_PATH
+    if not os.path.isfile(path):
+        if _can_prompt():
+            print(f"✘ deploy-tools.py not found next to this file: {path}")
+            for _ in range(3):
+                try:
+                    entered = input("Path to deploy-tools.py "
+                                    "(blank = quit): ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not entered:
+                    break
+                candidate = os.path.abspath(os.path.expanduser(entered))
+                if os.path.isfile(candidate):
+                    path = candidate
+                    break
+                print(f"  not a file: {candidate}")
+        if not os.path.isfile(path):
+            print(f"✘ deploy-tools.py not found next to this file: {path}",
+                  file=sys.stderr)
+            raise SystemExit(2)
+    CORE_PATH = path
+    spec = importlib.util.spec_from_file_location("deploy_tools_core", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules["deploy_tools_core"] = module
     assert spec.loader is not None
     spec.loader.exec_module(module)
     # The core uses PROG in copy-paste hints; when imported by the TUI,
     # sys.argv[0] is the TUI, so restore the CLI name.
-    module.PROG = os.path.basename(CORE_PATH)
+    module.PROG = os.path.basename(path)
     return module
 
 
@@ -48,6 +74,30 @@ TEXTUAL_HELP = (
     "  fix    : python3 -m pip install -r requirements-tui.txt\n"
     "  or keep using the CLI: python3 deploy-tools.py --help"
 )
+
+
+def _offer_install(requirements: List[str], label: str) -> bool:
+    """Ask before installing a missing dependency; restart if it works."""
+    if (os.environ.get("DEPLOY_TOOLS_TUI_REEXEC")
+            or not _can_prompt()):
+        return False
+    try:
+        answer = input(f"{label} Install now with pip? [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if answer.strip().lower() not in ("y", "yes"):
+        return False
+    cmd = [sys.executable, "-m", "pip", "install", *requirements]
+    print("  running: " + " ".join(cmd))
+    if subprocess.call(cmd) != 0:
+        print("  install failed; see the output above", file=sys.stderr)
+        return False
+    print("  installed; restarting the TUI ...")
+    env = {**os.environ, "DEPLOY_TOOLS_TUI_REEXEC": "1"}
+    os.environ.update(env)
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__),
+                              *sys.argv[1:]])
+
 
 try:
     import textual
@@ -75,6 +125,8 @@ try:
     from textual.widgets.data_table import RowKey
 except ImportError:
     print(TEXTUAL_HELP, file=sys.stderr)
+    _offer_install(["-r", os.path.join(HERE, "requirements-tui.txt")],
+                   "The Textual UI framework is missing.")
     raise SystemExit(2)
 
 
@@ -96,6 +148,7 @@ if _TVER < (8, 2) or _TVER >= (9, 0):
         f"  fix    : python3 -m pip install 'textual>=8.2,<9'",
         file=sys.stderr,
     )
+    _offer_install(["textual>=8.2,<9"], "The Textual version is unsupported.")
     raise SystemExit(2)
 
 
@@ -146,6 +199,84 @@ class Snapshot:
     issues: List[Any] = field(default_factory=list)
     volumes: List[Dict[str, Any]] = field(default_factory=list)
     loaded_at: float = 0.0
+
+    # Derived once per snapshot. Rebuilding these on every row/filter/refresh
+    # used to make 800 apps x 40k issues take ~3s in _populate_apps.
+    issue_by_app: Dict[str, List[Any]] = field(default_factory=dict, repr=False)
+    issue_counts: Dict[str, Tuple[int, int]] = field(default_factory=dict,
+                                                     repr=False)
+    host_issues: List[Any] = field(default_factory=list, repr=False)
+    problem_apps: set = field(default_factory=set, repr=False)
+    volumes_by_app: Dict[str, List[Dict[str, Any]]] = field(
+        default_factory=dict, repr=False)
+    domains_by_app: Dict[str, List[Tuple[Any, ...]]] = field(
+        default_factory=dict, repr=False)
+    all_domains: List[Tuple[Any, ...]] = field(default_factory=list,
+                                               repr=False)
+    search_blob: Dict[str, str] = field(default_factory=dict, repr=False)
+    total_err: int = 0
+    total_warn: int = 0
+
+    def __post_init__(self) -> None:
+        self.reindex()
+
+    def reindex(self) -> None:
+        """Build O(1) lookup tables once (no per-row scans in the UI loop)."""
+        by_app: Dict[str, List[Any]] = {}
+        for issue in self.issues:
+            app = str(getattr(issue, "app", "") or "")
+            by_app.setdefault(app, []).append(issue)
+        counts: Dict[str, Tuple[int, int]] = {}
+        total_err = total_warn = 0
+        for app, items in by_app.items():
+            err = warn = 0
+            for issue in items:
+                sev = getattr(issue, "sev", "")
+                if sev == "err":
+                    err += 1
+                elif sev == "warn":
+                    warn += 1
+            counts[app] = (err, warn)
+            total_err += err
+            total_warn += warn
+        self.issue_by_app = by_app
+        self.issue_counts = counts
+        self.host_issues = by_app.get("-", [])
+        self.problem_apps = {app for app, (e, w) in counts.items() if e or w}
+        self.total_err = total_err
+        self.total_warn = total_warn
+
+        vol_by_app: Dict[str, List[Dict[str, Any]]] = {}
+        for row in self.volumes:
+            vol_by_app.setdefault(str(row.get("app") or ""), []).append(row)
+        self.volumes_by_app = vol_by_app
+
+        domains_by_app: Dict[str, List[Tuple[Any, ...]]] = {}
+        all_domains: List[Tuple[Any, ...]] = []
+        for app in self.apps:
+            rows: List[Tuple[Any, ...]] = []
+            for ci in app.containers:
+                for domain in ci.domains:
+                    rows.append((domain, ci.name, ci.state,
+                                 core.DEFAULT_NET in ci.networks,
+                                 f"{ci.name}/{domain}"))
+            for domain in app.domains:
+                if not any(ci.domains and domain in ci.domains
+                           for ci in app.containers):
+                    rows.append((domain, "(no container)", app.state, None,
+                                 f"{app.name}/{domain}"))
+            domains_by_app[app.name] = rows
+            all_domains.extend(rows)
+        self.domains_by_app = domains_by_app
+        self.all_domains = all_domains
+
+        blobs: Dict[str, str] = {}
+        for app in self.apps:
+            parts = [app.name or "", str(getattr(app, "label", "") or ""),
+                     app.state or "", app.service_root or ""]
+            parts.extend(str(d) for d in (app.domains or []))
+            blobs[app.name] = " ".join(parts).lower()
+        self.search_blob = blobs
 
 
 @dataclass
@@ -206,9 +337,15 @@ def default_loader(caddy_root: Optional[str], extra_roots: List[str],
     core.COMPOSE_VERSION = health.get("compose") or ""
     apps, ctx = core.build_inventory(caddy_root, extra_roots)
     ctx["docker_health"] = health
-    if include_git:
-        for app in apps:
-            app.git = core.git_info(app.service_root, include_status=False)
+    if include_git and apps:
+        # Local .git reads are independent; do them in parallel but keep the
+        # result order stable (zip follows the input list).
+        with ThreadPoolExecutor(max_workers=min(8, len(apps))) as ex:
+            for app, info in zip(
+                    apps,
+                    ex.map(lambda a: core.git_info(a.service_root,
+                                                   include_status=False), apps)):
+                app.git = info
     issues = core.run_checks(apps, ctx)
     return Snapshot(apps=apps, ctx=ctx, issues=issues,
                     volumes=_volume_rows(apps), loaded_at=time.time())
@@ -503,6 +640,71 @@ class ConfirmScreen(FocusModal):
         self.dismiss(False)
 
 
+class RecoveryScreen(FocusModal):
+    """Ask the user what to do when something cannot be found.
+
+    Never silently quits and never calls an unavailable thing "broken": the
+    problem text is shown and the user chooses Retry, locate a path, open
+    Settings, continue, or quit.
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Continue")]
+
+    def __init__(self, title: str, body: str,
+                 choices: List[Tuple[str, str, str]],
+                 default: Optional[str] = None,
+                 path_label: Optional[str] = None,
+                 path_placeholder: str = "", path_value: str = ""):
+        super().__init__()
+        self.title_text = title
+        self.body_text = body
+        self.choices = list(choices or [("continue", "Continue", "default")])
+        self.path_label = path_label
+        self.path_placeholder = path_placeholder
+        self.path_value = path_value
+        if path_label:
+            self.FOCUS_ID = "#recovery-path"
+        else:
+            self.FOCUS_ID = "#" + (default or self.choices[0][0])
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog", classes="with-scroll"):
+            yield Static(Text(self.title_text), classes="title", markup=False)
+            with VerticalScroll(classes="scroll-body"):
+                yield Static(Text(self.body_text), classes="body",
+                             markup=False)
+                if self.path_label:
+                    yield Label(self.path_label)
+                    yield Input(value=self.path_value,
+                                placeholder=self.path_placeholder,
+                                id="recovery-path")
+            with Horizontal(classes="buttons"):
+                for choice_id, label, variant in self.choices:
+                    yield Button(label, id=choice_id,
+                                 variant=variant if variant else "default")
+
+    def _result(self, choice: str) -> Dict[str, Any]:
+        value = ""
+        try:
+            value = self.query_one("#recovery-path", Input).value.strip()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"choice": choice, "path": value}
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(self._result(event.button.id or "continue"))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.path_label and event.input.id == "recovery-path":
+            choice = "locate"
+            if not any(cid == "locate" for cid, _label, _v in self.choices):
+                choice = self.choices[0][0]
+            self.dismiss(self._result(choice))
+
+    def action_cancel(self) -> None:
+        self.dismiss({"choice": "continue", "path": ""})
+
+
 class AddNetworkScreen(FocusModal):
     FOCUS_ID = "#dry"
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
@@ -690,6 +892,8 @@ class ImportScreen(FocusModal):
         super().__init__()
         self.bundles = list(bundles or [])
         self.scanning = scanning
+        self._info_seq = 0
+        self._info_path = ""
 
     def _options(self) -> List[Tuple[str, str]]:
         opts: List[Tuple[str, str]] = []
@@ -729,7 +933,7 @@ class ImportScreen(FocusModal):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Static(Text("Import a bundle (restore)"), classes="title",
+            yield Static(Text("Import a bundle"), classes="title",
                          markup=False)
             yield Static(Text(
                 "I look in /opt/docker/backup, ~/bundles, ~/backup and the "
@@ -752,21 +956,58 @@ class ImportScreen(FocusModal):
                 yield Button("Apply", id="apply")
                 yield Button("Cancel", id="cancel")
 
-    def _update_info(self, path: str) -> None:
+    def _info_text(self, text: str) -> None:
         try:
             self.query_one("#bundle-info", Static).update(
-                Text(self._describe(path), markup=False))
+                Text(text, markup=False))
         except Exception:  # noqa: BLE001
             pass
 
-    def set_bundles(self, bundles: List[Dict[str, Any]]) -> None:
-        """Called from the discovery worker; safe if the dialog is gone."""
+    def set_info(self, path: str, seq: int, text: str) -> None:
+        """Worker result; ignored when the dialog moved on to another path."""
         if not getattr(self, "is_mounted", False):
             return
+        if seq != self._info_seq or path != self._info_path:
+            return
+        self._info_text(text)
+
+    def request_info(self, path: str) -> None:
+        """Show the picker immediately; read the manifest off the UI thread.
+
+        A multi-GB bundle stores its manifest after the payload in v1 exports;
+        reading it used to freeze the dialog for ~15s. The placeholder is
+        painted first and the worker fills in the summary when it has it.
+        """
+        self._info_seq += 1
+        self._info_path = path
+        seq = self._info_seq
+        if not path:
+            self._info_text(self._describe(path))
+            return
+        if not os.path.isfile(path):
+            self._info_text(f"That path is not a file: {path}")
+            return
+        self._info_text("Reading the bundle manifest… the list is ready; "
+                        "this can take a moment for a big bundle.")
+        worker = getattr(self.app, "describe_bundle", None)
+        if worker is None:
+            self._info_text(self._describe(path))
+            return
+        worker(self, path, seq)
+
+    def set_bundles(self, bundles: List[Dict[str, Any]]) -> None:
+        """Called from the discovery worker; safe before/after mount."""
         self.bundles = list(bundles or [])
         self.scanning = False
+        self._render_bundles()
+
+    def _render_bundles(self) -> None:
         try:
-            self.query_one("#bundle-select", Select).set_options(self._options())
+            select = self.query_one("#bundle-select", Select)
+        except Exception:  # noqa: BLE001 - not mounted yet; on_mount retries
+            return
+        try:
+            select.set_options(self._options())
         except Exception:  # noqa: BLE001
             pass
         first = self.bundles[0]["path"] if len(self.bundles) == 1 else ""
@@ -775,7 +1016,7 @@ class ImportScreen(FocusModal):
                 self.query_one("#bundle", Input).value = first
             except Exception:  # noqa: BLE001
                 pass
-        self._update_info(first)
+        self.request_info(first)
         if not self.bundles:
             try:
                 self.app.notify("no bundles found in the usual folders",
@@ -791,20 +1032,14 @@ class ImportScreen(FocusModal):
             self.query_one("#bundle", Input).value = str(value)
         except Exception:  # noqa: BLE001
             pass
-        self._update_info(str(value))
+        self.request_info(str(value))
 
     def on_mount(self) -> None:
         super().on_mount()
         if self.scanning:
-            self._update_info("")
+            self.request_info("")
             return
-        first = self.bundles[0]["path"] if len(self.bundles) == 1 else ""
-        if first:
-            try:
-                self.query_one("#bundle", Input).value = first
-            except Exception:  # noqa: BLE001
-                pass
-        self._update_info(first)
+        self._render_bundles()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
@@ -819,7 +1054,7 @@ class ImportScreen(FocusModal):
             return
         bundle = os.path.expanduser(bundle)
         if not os.path.isfile(bundle):
-            self._update_info(bundle)
+            self.request_info(bundle)
             self.app.notify("that bundle file does not exist", severity="error")
             return
         self.dismiss({
@@ -1019,8 +1254,8 @@ KEYS
   g  git check: asks the app's git remote if it still answers (network, 10s)
   a  network: inspect caddy_net, then declare it in the compose file
   m  volume → folder: move a Docker volume to a normal folder (verified)
-  e  backup: pack this app into one .tar.gz bundle
-  i  import: pick a bundle and restore it on this host
+  e  export: pack this app into one .tar.gz bundle
+  i  import: pick a bundle and import it on this host
   f  repair: guided fix loop (volumes, network, paths, sqlite); preview first
   s  settings: caddy root, data root, log height, theme, audit
   p/u/o  filter: problems / running / stopped (press again to clear)
@@ -1037,14 +1272,17 @@ WHAT THE ACTIONS MEAN
   Volume→folder (m)  copies a named volume into a folder, verifies the copy,
                      switches compose to a bind mount and keeps the old volume
                      as a backup. `Repair` can do this for all apps at once.
-  Backup/Restore     one file carries compose + data + caddy site. Restore finds
+  Export/Import      one file carries compose + data + caddy site. Import finds
                      bundles in /opt/docker/backup, ~/bundles and the cwd.
   Repair (f)         walks the drift it detected, one item at a time. Preview
                      runs the same command with --dry-run; Apply asks again.
 
 SAFETY
+  When something cannot be found (Docker, apps, Caddyfile, an app's compose
+  files), a recovery dialog asks you to locate it, open Settings, retry, or
+  continue; the TUI does not silently quit.
   Every mutation starts as a dry run. Apply is a second, explicit confirmation.
-  Restore additionally asks you to type the app name. Data destinations are
+  Import additionally asks you to type the app name. Data destinations are
   never merged: a collision makes the tool ask you, or refuse safely.
 
 FILES
@@ -1194,7 +1432,7 @@ class InventoryApp(App[None]):
         Binding("g", "git_probe", "Git check"),
         Binding("a", "add_network", "Network"),
         Binding("m", "migrate", "Volume→folder"),
-        Binding("e", "export", "Backup"),
+        Binding("e", "export", "Export"),
         Binding("i", "import_", "Import"),
         Binding("f", "fix", "Repair"),
         Binding("s", "settings", "Settings"),
@@ -1230,6 +1468,7 @@ class InventoryApp(App[None]):
         self.config = dict(config or core.CONFIG_DEFAULTS)
         self.config_path = config_path or core.CONFIG_PATH
         self.config_problems = list(config_problems or [])
+        self._caddy_root_cli = caddy_root
         self.caddy_root = caddy_root
         self.extra_roots = list(extra_roots or [])
         self.no_config = no_config
@@ -1249,6 +1488,15 @@ class InventoryApp(App[None]):
         self.small_terminal = False
         self.size_warning_shown = False
         self._suppress_highlight = False
+        self._detail_cache: set = set()
+        self._app_columns: List[Any] = []
+        self._app_order: List[str] = []
+        self._app_row_sig: Dict[str, tuple] = {}
+        self._recovery_open = False
+        self._no_apps_prompted = False
+        self._caddy_prompted = False
+        self._missing_apps_prompted: set = set()
+        self._widget_cache: Dict[str, Any] = {}
         try:
             self.log_height = max(10, min(90, int(self.config.get("log_height", 50))))
         except (TypeError, ValueError):
@@ -1349,7 +1597,7 @@ class InventoryApp(App[None]):
         try:
             if len(self.screen_stack) != 1:
                 return
-            self.query_one("#apps", DataTable).focus()
+            self._q("#apps", DataTable).focus()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1359,7 +1607,7 @@ class InventoryApp(App[None]):
             if len(self.screen_stack) != 1:
                 return
             if getattr(event, "widget", None) is self:
-                self.query_one("#apps", DataTable).focus()
+                self._q("#apps", DataTable).focus()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1371,20 +1619,30 @@ class InventoryApp(App[None]):
             focus = self.focused
             if (focus is None or not getattr(focus, "is_mounted", False)
                     or getattr(focus, "screen", None) is not self.screen):
-                self.query_one("#apps", DataTable).focus()
+                self._q("#apps", DataTable).focus()
         except Exception:  # noqa: BLE001
             pass
 
+    def _q(self, selector: str, cls: Any = None) -> Any:
+        """Cached main-screen widget lookup (avoids a DOM query per row)."""
+        widget = self._widget_cache.get(selector)
+        if widget is not None and getattr(widget, "is_mounted", False):
+            return widget
+        widget = self.query_one(selector, cls) if cls else self.query_one(selector)
+        self._widget_cache[selector] = widget
+        return widget
+
     def _setup_tables(self) -> None:
-        apps = self.query_one("#apps", DataTable)
-        apps.add_columns("App", "State", "Containers", "Issues", "Root")
-        containers = self.query_one("#containers", DataTable)
+        apps = self._q("#apps", DataTable)
+        self._app_columns = list(apps.add_columns(
+            "App", "State", "Containers", "Issues", "Root"))
+        containers = self._q("#containers", DataTable)
         containers.add_columns("Name", "Service", "Image", "State", "Health",
                                  "Ports", "Networks")
-        volumes = self.query_one("#volumes", DataTable)
+        volumes = self._q("#volumes", DataTable)
         volumes.add_columns("Volume", "Container", "Size", "Engine", "Ready",
                             "Blockers")
-        domains = self.query_one("#domains", DataTable)
+        domains = self._q("#domains", DataTable)
         domains.add_columns("Domain", "Container", "State", "Caddy net")
 
     # ---- data loading ---------------------------------------------------
@@ -1407,6 +1665,7 @@ class InventoryApp(App[None]):
 
     def _refresh_ok(self, snapshot: Snapshot, elapsed: float = 0.0) -> None:
         self.snapshot = snapshot
+        self._detail_cache.clear()
         self.stale = False
         self.error_text = ""
         self.last_loaded = snapshot.loaded_at or time.time()
@@ -1415,17 +1674,57 @@ class InventoryApp(App[None]):
             self._set_banner("")
         self._update_health()
         self._populate_apps(select_name=self.selected_name)
-        err = sum(1 for i in snapshot.issues if i.sev == "err")
-        warn = sum(1 for i in snapshot.issues if i.sev == "warn")
+        err, warn = snapshot.total_err, snapshot.total_warn
         took = f" in {elapsed:.2f}s" if elapsed else ""
         self._set_status(f"refreshed {time.strftime('%H:%M:%S')}{took} · "
                          f"{len(snapshot.apps)} apps · {err} err · {warn} warn")
         self._log(f"refresh: {len(snapshot.apps)} apps, {err} err, {warn} warn{took}")
-        if not snapshot.apps and not self.small_terminal:
-            roots = snapshot.ctx.get("services_roots") or []
-            self._set_banner(
-                "No apps found. Scanned: " + (", ".join(roots) or "(none)") +
-                " — press s to add a service root, or run `search`.", False)
+        roots = snapshot.ctx.get("services_roots") or []
+        if not snapshot.apps:
+            if not self.small_terminal:
+                self._set_banner(
+                    "No apps found. Scanned: " + (", ".join(roots) or "(none)") +
+                    " — press s to add a service root, or run `search`.", False)
+            if not self._no_apps_prompted:
+                self._no_apps_prompted = True
+                self._ask_recovery(
+                    "No apps found",
+                    "I scanned these folders for compose files:\n  "
+                    + ("\n  ".join(roots) or "(none)")
+                    + "\n\nAdd the folder that contains them, open Settings, "
+                      "or continue browsing. You can also press r to scan again.",
+                    [("locate", "Locate folder", "primary"),
+                     ("settings", "Open Settings", "default"),
+                     ("retry", "Retry", "default"),
+                     ("continue", "Continue", "default")],
+                    default="locate",
+                    path_label="Folder that contains your compose files",
+                    path_placeholder="/opt/docker",
+                    on_path=self._locate_service_root)
+        else:
+            self._no_apps_prompted = False
+        caddy = snapshot.ctx.get("caddyfile")
+        if snapshot.apps and not caddy:
+            if not self._caddy_prompted:
+                self._caddy_prompted = True
+                searched = snapshot.ctx.get("caddy_searched") or []
+                self._ask_recovery(
+                    "Caddyfile not found",
+                    "Apps were found, but no Caddyfile was found.\n"
+                    "Searched:\n  "
+                    + ("\n  ".join(searched) or "(no caddy roots)")
+                    + "\n\nPoint me at the Caddyfile (or its folder), open "
+                      "Settings, or continue without Caddy data.",
+                    [("locate", "Locate Caddyfile", "primary"),
+                     ("settings", "Open Settings", "default"),
+                     ("continue", "Continue", "default")],
+                    default="locate",
+                    path_label="Caddyfile folder (or the Caddyfile path)",
+                    path_placeholder="/opt/dockdata/caddy",
+                    on_path=self._locate_caddy_root)
+        elif caddy:
+            self._caddy_prompted = False
+        self._maybe_ask_missing_app()
         if any((row.get("size", -1) < 0) for row in snapshot.volumes):
             self.refresh_volume_sizes()
 
@@ -1458,6 +1757,7 @@ class InventoryApp(App[None]):
     def _apply_volume_sizes(self, sizes: Dict[str, int]) -> None:
         if not self.snapshot:
             return
+        self._detail_cache.clear()
         free = core.free_space(core.STD_DATA_ROOT)
         for row in self.snapshot.volumes:
             size = sizes.get(row.get("volume") or "", row.get("size", -1))
@@ -1489,7 +1789,173 @@ class InventoryApp(App[None]):
             self._set_banner("No data — refresh failed. Press r to retry.", True)
             self._show_error_state(card)
             self._set_status("refresh failed — no data")
+            self._ask_recovery(
+                "Cannot load the inventory", card,
+                [("retry", "Retry", "primary"),
+                 ("settings", "Open Settings", "default"),
+                 ("quit", "Quit", "error")],
+                default="retry")
         self.notify("refresh failed; see the log", severity="error")
+
+    # ---- recovery prompts (never silently quit / call it "broken") -----
+    def _ask_recovery(self, title: str, body: str,
+                      choices: List[Tuple[str, str, str]],
+                      default: Optional[str] = None,
+                      path_label: Optional[str] = None,
+                      path_placeholder: str = "", path_value: str = "",
+                      on_path: Optional[Callable[[str], bool]] = None) -> bool:
+        """Ask the user; returns False when another prompt is already open."""
+        if self._recovery_open:
+            return False
+        path_handler = on_path
+
+        def ask() -> None:
+            self._recovery_open = True
+
+            def done(result: Optional[Dict[str, Any]]) -> None:
+                self._recovery_open = False
+                if not result:
+                    return
+                choice = str(result.get("choice") or "continue")
+                if choice == "retry":
+                    self.refresh_data()
+                elif choice == "settings":
+                    self.action_settings()
+                elif choice == "quit":
+                    self.exit()
+                elif choice == "locate" and path_handler:
+                    ok = False
+                    try:
+                        ok = path_handler(str(result.get("path") or "").strip())
+                    except Exception as exc:  # noqa: BLE001
+                        self.notify(short(exc), severity="error")
+                    if not ok:
+                        ask()
+
+            try:
+                self.push_screen(RecoveryScreen(
+                    title, body, choices, default=default,
+                    path_label=path_label, path_placeholder=path_placeholder,
+                    path_value=path_value), done)
+            except Exception:  # noqa: BLE001
+                self._recovery_open = False
+                raise
+
+        ask()
+        return True
+
+    def _save_config_patch(self, patch: Dict[str, Any]) -> List[str]:
+        cfg = dict(self.config)
+        cfg.update(patch)
+        path, problems = core.save_config(cfg, self.config_path)
+        if not problems:
+            self.config = cfg
+            if path:
+                self.config_path = path
+            core.apply_config(self.config)
+        return problems
+
+    def _locate_service_root(self, raw: str) -> bool:
+        if not raw:
+            self.notify("enter a folder path", severity="warning")
+            return False
+        path = os.path.abspath(os.path.expanduser(raw))
+        if not os.path.isdir(path):
+            self.notify(f"not a folder: {path}", severity="error")
+            return False
+        if path not in self.extra_roots:
+            self.extra_roots.append(path)
+        roots = list(self.config.get("services_dirs") or [])
+        if path not in roots:
+            roots.append(path)
+            problems = self._save_config_patch({"services_dirs": roots})
+            if problems:
+                self.notify("using this folder for the session only: "
+                           + problems[0], severity="warning", timeout=6)
+        if hasattr(self.runner, "global_args"):
+            self.runner.global_args = self._global_args()
+        self._no_apps_prompted = False
+        self.refresh_data()
+        return True
+
+    def _locate_caddy_root(self, raw: str) -> bool:
+        if not raw:
+            self.notify("enter the Caddyfile folder or path",
+                        severity="warning")
+            return False
+        path = os.path.abspath(os.path.expanduser(raw))
+        if os.path.isfile(path) and os.path.basename(path) == "Caddyfile":
+            root = os.path.dirname(path)
+        elif (os.path.isdir(path)
+              and os.path.isfile(os.path.join(path, "Caddyfile"))):
+            root = path
+        else:
+            self.notify(f"no Caddyfile found at {path}", severity="error")
+            return False
+        self.caddy_root = root
+        problems = self._save_config_patch({"caddy_root": root})
+        if problems:
+            self.notify("using this Caddy root for the session only: "
+                        + problems[0], severity="warning", timeout=6)
+        if hasattr(self.runner, "global_args"):
+            self.runner.global_args = self._global_args()
+        self._caddy_prompted = False
+        self.refresh_data()
+        return True
+
+    def _locate_compose_folder(self, raw: str) -> bool:
+        if not raw:
+            self.notify("enter a folder path", severity="warning")
+            return False
+        path = os.path.abspath(os.path.expanduser(raw))
+        if os.path.isfile(path):
+            if os.path.basename(path) in core.COMPOSE_NAMES:
+                path = os.path.dirname(path)
+            else:
+                self.notify("that file is not a compose file", severity="error")
+                return False
+        return self._locate_service_root(path)
+
+    def _maybe_ask_missing_app(self) -> None:
+        snap = self.snapshot
+        app = self._selected_app()
+        if not snap or not app:
+            return
+        if ("NO_COMPOSE" not in (app.flags or [])
+                or app.name.startswith("__orphan__")):
+            # Only apps the inventory already marked as having no compose file
+            # are "not found"; fake/partial snapshots are left alone.
+            self._missing_apps_prompted.discard(app.name)
+            return
+        missing: List[str] = []
+        if not app.compose_file or not os.path.isfile(app.compose_file):
+            missing.append("compose file")
+        if not app.service_root or not os.path.isdir(app.service_root):
+            missing.append("service folder")
+        if not missing:
+            self._missing_apps_prompted.discard(app.name)
+            return
+        if app.name in self._missing_apps_prompted:
+            return
+        body = (
+            f"App '{app.label or app.name}' cannot be managed because the "
+            f"{' and '.join(missing)} cannot be found.\n\n"
+            f"root    : {app.service_root or '(not discovered)'}\n"
+            f"compose : {app.compose_file or '(not discovered)'}\n\n"
+            "Locate the folder that contains its compose file, open Settings "
+            "to add a service root, or continue browsing.")
+        shown = self._ask_recovery(
+            "Cannot find this app's files", body,
+            [("locate", "Locate folder", "primary"),
+             ("settings", "Open Settings", "default"),
+             ("continue", "Continue", "default")],
+            default="locate",
+            path_label="Folder containing the compose file",
+            path_placeholder="/opt/docker/<app>",
+            path_value=app.service_root or "",
+            on_path=self._locate_compose_folder)
+        if shown:
+            self._missing_apps_prompted.add(app.name)
 
     # ---- health / banner / status --------------------------------------
     def on_resize(self, _event: Any) -> None:
@@ -1509,23 +1975,22 @@ class InventoryApp(App[None]):
 
     def _update_health(self) -> None:
         if not self.snapshot:
-            self.query_one("#health", Static).update(
+            self._q("#health", Static).update(
                 Text("docker: unreachable · no inventory loaded"))
             return
         ctx = self.snapshot.ctx
         health = ctx.get("docker_health") or {}
-        err = sum(1 for i in self.snapshot.issues if i.sev == "err")
-        warn = sum(1 for i in self.snapshot.issues if i.sev == "warn")
+        err, warn = self.snapshot.total_err, self.snapshot.total_warn
         caddy = ctx.get("caddyfile") or "not found"
         prefix = "STALE · " if self.stale else ""
-        self.query_one("#health", Static).update(Text(
+        self._q("#health", Static).update(Text(
             f"{prefix}docker {health.get('server') or '?'} · "
             f"compose {health.get('compose') or '?'} · "
             f"caddy {caddy} · {len(self.snapshot.apps)} apps · "
             f"{err} err · {warn} warn"))
 
     def _set_banner(self, text: str, error: bool = False) -> None:
-        banner = self.query_one("#banner", Static)
+        banner = self._q("#banner", Static)
         if not text:
             banner.display = False
             return
@@ -1533,7 +1998,7 @@ class InventoryApp(App[None]):
         banner.update(Text(text, style="bold red" if error else "bold yellow"))
 
     def _set_status(self, text: str) -> None:
-        self.query_one("#status", Static).update(Text(short(text, 180)))
+        self._q("#status", Static).update(Text(short(text, 180)))
 
     def _apply_log_height(self, height: Any = None) -> None:
         try:
@@ -1543,7 +2008,7 @@ class InventoryApp(App[None]):
             pct = 50
         self.log_height = max(10, min(90, pct))
         try:
-            self.query_one("#log", RichLog).styles.height = f"{self.log_height}%"
+            self._q("#log", RichLog).styles.height = f"{self.log_height}%"
         except Exception:  # noqa: BLE001 - before mount or without a log pane
             pass
 
@@ -1569,76 +2034,107 @@ class InventoryApp(App[None]):
     def _log(self, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
         text = core.redact_secrets(safe_text(text))
+        out = Text()
         for line in text.splitlines() or [""]:
             entry = f"[{stamp}] {line}"
             self.log_history.append(entry)
-            self.query_one("#log", RichLog).write(Text(entry))
+            if out.plain:
+                out.append("\n")
+            out.append(entry)
+        # One widget write per call (multi-line problem cards used to be one
+        # write per line), and trim in batches instead of copying the list on
+        # every single streamed line.
+        self._q("#log", RichLog).write(out)
         cap = max(100, int(core.LOG_LINES))
-        if len(self.log_history) > cap:
-            self.log_history = self.log_history[-cap:]
+        if len(self.log_history) > cap + 256:
+            del self.log_history[:len(self.log_history) - cap]
 
     # ---- app table ------------------------------------------------------
     def _filtered_apps(self) -> List[Any]:
         if not self.snapshot:
             return []
-        apps = list(self.snapshot.apps)
+        snap = self.snapshot
+        apps = list(snap.apps)
         text = self.filter_text.strip().lower()
         if self.mode == "problems":
-            bad = {i.app for i in self.snapshot.issues}
+            bad = snap.problem_apps
             apps = [a for a in apps if a.name in bad or a.flags]
         elif self.mode == "running":
             apps = [a for a in apps if a.group == "RUNNING"]
         elif self.mode == "stopped":
             apps = [a for a in apps if a.group != "RUNNING"]
         if text:
-            apps = [a for a in apps
-                    if text in a.name.lower()
-                    or text in (a.label or "").lower()
-                    or text in (a.state or "").lower()
-                    or text in (a.service_root or "").lower()
-                    or any(text in d.lower() for d in (a.domains or []))]
+            blobs = snap.search_blob
+            apps = [a for a in apps if text in blobs.get(a.name, "")]
         if self.sort_mode == 1:
             order = {"RUNNING": 0, "BROKEN": 1, "NOT RUNNING": 2,
                      "DISABLED": 3, "UNMANAGED": 4}
             apps.sort(key=lambda a: (order.get(a.group, 9), a.label.lower()))
         elif self.sort_mode == 2:
+            counts = snap.issue_counts
+
             def sev(a):
-                mine = [i for i in self.snapshot.issues if i.app == a.name]
-                return (0 if any(i.sev == "err" for i in mine) else
-                        1 if mine else 2, a.label.lower())
+                err, warn = counts.get(a.name, (0, 0))
+                return (0 if err else 1 if warn else 2, a.label.lower())
             apps.sort(key=sev)
         else:
             apps.sort(key=lambda a: a.label.lower())
         return apps
 
+    def _app_sig(self, app: Any, err: int, warn: int) -> Tuple[Any, ...]:
+        root = short(app.service_root or "-", 60)
+        label = app.label or app.name
+        return (label, app.state, len(app.containers), err, warn, root)
+
+    def _app_cells(self, app: Any, err: int, warn: int) -> List[Text]:
+        issue_cell = Text()
+        if err:
+            issue_cell.append(f"{err} ✘", style="bold red")
+        if warn:
+            issue_cell.append(("  " if err else "") + f"{warn} ⚠",
+                              style="bold yellow")
+        if not err and not warn:
+            issue_cell.append("·", style="dim")
+        return [Text(app.label or app.name), Text(app.state),
+                Text(str(len(app.containers))), issue_cell,
+                Text(short(app.service_root or "-", 60))]
+
     def _populate_apps(self, select_name: Optional[str] = None) -> None:
-        table = self.query_one("#apps", DataTable)
-        table.clear()
+        table = self._q("#apps", DataTable)
         apps = self._filtered_apps()
         if select_name:
             self.selected_name = select_name
+        counts = self.snapshot.issue_counts if self.snapshot else {}
+        order = [a.name for a in apps]
+        sigs: Dict[str, tuple] = {}
         for app in apps:
-            mine = [i for i in (self.snapshot.issues if self.snapshot else [])
-                    if i.app == app.name]
-            err = sum(1 for i in mine if i.sev == "err")
-            warn = sum(1 for i in mine if i.sev == "warn")
-            issue_cell = Text()
-            if err:
-                issue_cell.append(f"{err} ✘", style="bold red")
-            if warn:
-                issue_cell.append(("  " if err else "") + f"{warn} ⚠",
-                                  style="bold yellow")
-            if not err and not warn:
-                issue_cell.append("·", style="dim")
-            table.add_row(
-                Text(app.label or app.name),
-                Text(app.state),
-                Text(str(len(app.containers))),
-                issue_cell,
-                Text(short(app.service_root or "-", 60)),
-                key=app.name,
-            )
-        visible = {a.name for a in apps}
+            sigs[app.name] = self._app_sig(app, *counts.get(app.name, (0, 0)))
+
+        same_rows = order == self._app_order and bool(self._app_columns)
+        if same_rows:
+            # Same rows: do no work when nothing changed; otherwise update only
+            # the cells whose content actually changed. Text() objects are
+            # created only for those rows.
+            changed = [a for a in apps
+                       if self._app_row_sig.get(a.name) != sigs[a.name]]
+            try:
+                for app in changed:
+                    cells = self._app_cells(
+                        app, *counts.get(app.name, (0, 0)))
+                    for col, cell in zip(self._app_columns, cells):
+                        table.update_cell(app.name, col, cell)
+            except Exception:  # noqa: BLE001 - fall back to a clean rebuild
+                same_rows = False
+        if not same_rows:
+            table.clear()
+            for app in apps:
+                table.add_row(*self._app_cells(
+                    app, *counts.get(app.name, (0, 0))), key=app.name)
+            order = [a.name for a in apps]
+        self._app_order = order
+        self._app_row_sig = sigs
+
+        visible = set(order)
         if self.selected_name not in visible:
             self.selected_name = apps[0].name if apps else None
         if apps and self.selected_name:
@@ -1651,7 +2147,9 @@ class InventoryApp(App[None]):
                 pass
             finally:
                 self._suppress_highlight = False
-        self._update_detail()
+        # Only the visible tab needs to be built now; hidden tabs render when
+        # the user opens them (or when a full update is requested explicitly).
+        self._update_detail(only_active=True)
 
     def _selected_app(self) -> Optional[Any]:
         if not self.snapshot or not self.selected_name:
@@ -1665,11 +2163,13 @@ class InventoryApp(App[None]):
         if event.data_table.id == "apps" and event.row_key.value:
             self.selected_name = str(event.row_key.value)
             self._update_detail(only_active=True)
+            self._maybe_ask_missing_app()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id == "apps" and event.row_key.value:
             self.selected_name = str(event.row_key.value)
             self._update_detail(only_active=True)
+            self._maybe_ask_missing_app()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "filter":
@@ -1686,51 +2186,60 @@ class InventoryApp(App[None]):
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "filter":
-            self.query_one("#apps", DataTable).focus()
+            self._q("#apps", DataTable).focus()
 
     # ---- detail views ---------------------------------------------------
     def _active_tab(self) -> str:
         try:
-            return str(self.query_one("#tabs", TabbedContent).active or "")
+            return str(self._q("#tabs", TabbedContent).active or "")
         except Exception:  # noqa: BLE001
             return ""
+
+    def _render_detail(self, tab: str, app: Optional[Any], fn: Callable,
+                       depends_app: bool = True) -> None:
+        # Cache identical renders. Networks are global, so moving the cursor
+        # must not rebuild them; filter typing usually keeps the same app.
+        key = (tab, app.name if (depends_app and app) else "")
+        if key in self._detail_cache:
+            return
+        self._detail_cache.add(key)
+        fn()
 
     def _update_detail(self, only_active: bool = False) -> None:
         # A queued row-highlight can arrive while the screen is shutting down.
         try:
-            self.query_one("#overview", Static)
+            self._q("#overview", Static)
         except Exception:  # noqa: BLE001
             return
         app = self._selected_app()
-        if not only_active:
-            self._render_overview(app)
-            self._render_containers(app)
-            self._render_issues(app)
-            self._render_networks()
-            self._render_volumes(app)
-            self._render_domains(app)
-            self._render_git(app)
-            return
-        # Moving the cursor only needs the visible tab; rendering all seven
-        # tabs on every keystroke is what made the app feel sluggish.
-        renderers = {
-            "tab-overview": lambda: self._render_overview(app),
-            "tab-containers": lambda: self._render_containers(app),
-            "tab-issues": lambda: self._render_issues(app),
-            "tab-networks": lambda: self._render_networks(),
-            "tab-volumes": lambda: self._render_volumes(app),
-            "tab-domains": lambda: self._render_domains(app),
-            "tab-git": lambda: self._render_git(app),
+        tabs = {
+            "tab-overview": (self._render_overview, app, True),
+            "tab-containers": (self._render_containers, app, True),
+            "tab-issues": (self._render_issues, app, True),
+            "tab-networks": (self._render_networks, None, False),
+            "tab-volumes": (self._render_volumes, app, True),
+            "tab-domains": (self._render_domains, app, True),
+            "tab-git": (self._render_git, app, True),
         }
-        renderer = renderers.get(self._active_tab())
-        if renderer:
-            renderer()
+        if only_active:
+            entry = tabs.get(self._active_tab())
+            if entry:
+                fn, target, depends = entry
+                self._render_detail(
+                    self._active_tab(), target,
+                    (lambda: fn(target)) if depends else fn, depends)
+            return
+        for name, (fn, target, depends) in tabs.items():
+            self._render_detail(
+                name, target,
+                (lambda fn=fn, target=target: fn(target)) if depends else fn,
+                depends)
 
     def on_tabbed_content_tab_activated(self, event: Any) -> None:
         self._update_detail(only_active=True)
 
     def _render_overview(self, app: Optional[Any]) -> None:
-        view = self.query_one("#overview", Static)
+        view = self._q("#overview", Static)
         if not app:
             view.update(Text("Select an app on the left."))
             return
@@ -1764,7 +2273,7 @@ class InventoryApp(App[None]):
         view.update(table)
 
     def _render_containers(self, app: Optional[Any]) -> None:
-        table = self.query_one("#containers", DataTable)
+        table = self._q("#containers", DataTable)
         table.clear()
         if not app:
             return
@@ -1777,110 +2286,131 @@ class InventoryApp(App[None]):
                 key=ci.name,
             )
 
-    def _write_issue(self, issue: Any) -> None:
-        log = self.query_one("#issues", RichLog)
+    def _issue_text(self, issue: Any) -> Text:
         line = Text()
         mark = "✘" if issue.sev == "err" else "⚠"
         line.append(f"{mark} {issue.code}", style="bold red" if issue.sev == "err"
                     else "bold yellow")
         line.append(f"  {issue.msg}")
-        log.write(line)
         if issue.hint:
             for hl in safe_text(issue.hint).splitlines():
-                log.write(Text(f"   → {hl}", style="dim"))
+                line.append(f"\n   → {hl}", style="dim")
         if issue.detail:
             for dl in safe_text(issue.detail).splitlines():
-                log.write(Text(f"     {dl}", style="dim"))
+                line.append(f"\n     {dl}", style="dim")
+        return line
 
     def _render_issues(self, app: Optional[Any]) -> None:
-        log = self.query_one("#issues", RichLog)
+        log = self._q("#issues", RichLog)
         log.clear()
-        if not self.snapshot:
+        snapshot = self.snapshot
+        if not snapshot:
             log.write(Text("No inventory loaded."))
             return
-        host = [i for i in self.snapshot.issues if i.app == "-"]
-        if host:
-            log.write(Text("HOST / CADDY", style="bold"))
-            for issue in host:
-                self._write_issue(issue)
+        out = Text()
+        if snapshot.host_issues:
+            out.append("HOST / CADDY", style="bold")
+            for issue in snapshot.host_issues:
+                out.append("\n")
+                out.append(self._issue_text(issue))
         if not app:
-            log.write(Text("Select an app to see its issues.", style="dim"))
+            out.append("\n" if out.plain else "")
+            out.append("Select an app to see its issues.", style="dim")
+            log.write(out)
             return
-        mine = [i for i in self.snapshot.issues if i.app == app.name]
+        mine = snapshot.issue_by_app.get(app.name, [])
         if not mine:
-            log.write(Text(f"No issues for {app.name}.", style="green"))
+            if out.plain:
+                out.append("\n")
+            out.append(f"No issues for {app.name}.", style="green")
+            log.write(out)
+            return
         for issue in mine:
-            self._write_issue(issue)
+            if out.plain:
+                out.append("\n")
+            out.append(self._issue_text(issue))
+        log.write(out)
 
     def _render_networks(self) -> None:
-        log = self.query_one("#networks", RichLog)
+        log = self._q("#networks", RichLog)
         log.clear()
-        if not self.snapshot:
+        snapshot = self.snapshot
+        if not snapshot:
             log.write(Text("No inventory loaded."))
             return
-        ctx = self.snapshot.ctx
-        apps = self.snapshot.apps
+        ctx = snapshot.ctx
+        apps = snapshot.apps
         available = ctx.get("docker_nets") or []
         caddy_nets = ctx.get("caddy_nets") or []
         drivers = {n.name: n.driver for n in (ctx.get("network_infos") or [])}
-        log.write(Text(f"Caddyfile: {ctx.get('caddyfile') or 'not found'}",
-                       style="bold"))
+        lines: List[Tuple[str, str]] = []
+
+        def put(text: str, style: str = "") -> None:
+            lines.append((text, style))
+
+        put(f"Caddyfile: {ctx.get('caddyfile') or 'not found'}", "bold")
         if ctx.get("caddy_searched"):
-            log.write(Text("looked: " + "; ".join(ctx["caddy_searched"][:8]),
-                           style="dim"))
-        log.write(Text("AVAILABLE", style="bold"))
+            put("looked: " + "; ".join(ctx["caddy_searched"][:8]), "dim")
+        put("AVAILABLE", "bold")
         if not available:
-            log.write(Text("  (none)", style="yellow"))
+            put("  (none)", "yellow")
         for name in sorted(available):
             tag = " [caddy]" if name in caddy_nets else ""
-            log.write(Text(f"  - {name} {drivers.get(name, '')}{tag}"))
+            put(f"  - {name} {drivers.get(name, '')}{tag}")
         declared: Dict[str, Dict[str, Any]] = {}
         for app in apps:
             for key, net in (app.compose_networks or {}).items():
                 eff = net.get("name") or key
-                entry = declared.setdefault(eff, {"external": net.get("external"),
-                                                  "services": [], "apps": []})
+                entry = declared.setdefault(eff, {
+                    "external": net.get("external"), "services": [], "apps": []})
                 entry["services"].extend(f"{app.name}/{s}"
                                          for s in (net.get("services") or []))
                 if app.name not in entry["apps"]:
                     entry["apps"].append(app.name)
-        log.write(Text("DECLARED BY APPS", style="bold"))
+        put("DECLARED BY APPS", "bold")
         if not declared:
-            log.write(Text("  (none)", style="yellow"))
+            put("  (none)", "yellow")
         for name in sorted(declared):
             entry = declared[name]
             missing = entry.get("external") and name not in available
             flag = " MISSING" if missing else " ok"
-            log.write(Text(f"  - {name} ({'external' if entry.get('external') else 'project'}){flag}",
-                           style="red" if missing else "green"))
-            log.write(Text(f"      apps: {', '.join(entry['apps'])}", style="dim"))
+            put(f"  - {name} ({'external' if entry.get('external') else 'project'})"
+                f"{flag}", "red" if missing else "green")
+            put(f"      apps: {', '.join(entry['apps'])}", "dim")
             if entry["services"]:
-                log.write(Text("      services: " + ", ".join(entry["services"]),
-                               style="dim"))
+                put("      services: " + ", ".join(entry["services"]), "dim")
             if missing:
                 near = core.nearest_network(name, available, caddy_nets)
                 fix = f"      docker network create {name}"
                 if near:
                     fix += f"   or reuse '{near}'"
-                log.write(Text(fix, style="yellow"))
-        log.write(Text("MEMBERS", style="bold"))
+                put(fix, "yellow")
+        put("MEMBERS", "bold")
         members: Dict[str, List[str]] = {}
         for app in apps:
             for ci in app.containers:
                 for net in ci.networks:
                     members.setdefault(net, []).append(f"{app.name}/{ci.name}")
         if not members:
-            log.write(Text("  (no container networks)", style="dim"))
+            put("  (no container networks)", "dim")
         for name in sorted(members):
             tag = " [caddy]" if name in caddy_nets else ""
-            log.write(Text(f"  - {name}{tag}: " + ", ".join(sorted(members[name]))))
+            put(f"  - {name}{tag}: " + ", ".join(sorted(members[name])))
+        out = Text()
+        for i, (text, style) in enumerate(lines):
+            if i:
+                out.append("\n")
+            out.append(text, style=style)
+        log.write(out)
 
     def _render_volumes(self, app: Optional[Any]) -> None:
-        table = self.query_one("#volumes", DataTable)
+        table = self._q("#volumes", DataTable)
         table.clear()
-        if not self.snapshot:
+        snapshot = self.snapshot
+        if not snapshot:
             return
-        rows = [r for r in self.snapshot.volumes if not app or r["app"] == app.name]
+        rows = (snapshot.volumes_by_app.get(app.name, []) if app
+                else snapshot.volumes)
         for row in rows:
             table.add_row(
                 Text(row["volume"]), Text(row["container"]),
@@ -1892,26 +2422,20 @@ class InventoryApp(App[None]):
             )
 
     def _render_domains(self, app: Optional[Any]) -> None:
-        table = self.query_one("#domains", DataTable)
+        table = self._q("#domains", DataTable)
         table.clear()
-        if not self.snapshot:
+        snapshot = self.snapshot
+        if not snapshot:
             return
-        apps = [app] if app else self.snapshot.apps
-        for a in apps:
-            for ci in a.containers:
-                for domain in ci.domains:
-                    table.add_row(
-                        Text(domain), Text(ci.name), Text(ci.state),
-                        Text("yes" if core.DEFAULT_NET in ci.networks else "no"),
-                        key=f"{ci.name}/{domain}")
-            for domain in a.domains:
-                if not any(ci.domains and domain in ci.domains for ci in a.containers):
-                    table.add_row(Text(domain), Text("(no container)"),
-                                  Text(a.state), Text("-"),
-                                  key=f"{a.name}/{domain}")
+        rows = (snapshot.domains_by_app.get(app.name, []) if app
+                else snapshot.all_domains)
+        for domain, container, state, caddy_net, key in rows:
+            net_text = "-" if caddy_net is None else ("yes" if caddy_net else "no")
+            table.add_row(Text(domain), Text(container), Text(state),
+                          Text(net_text), key=key)
 
     def _render_git(self, app: Optional[Any]) -> None:
-        view = self.query_one("#git", Static)
+        view = self._q("#git", Static)
         if not app:
             view.update(Text("Select an app."))
             return
@@ -1944,7 +2468,7 @@ class InventoryApp(App[None]):
                 focus = self.focused
                 if (focus is None or not getattr(focus, "is_mounted", False)
                         or getattr(focus, "screen", None) is not self.screen):
-                    self.query_one("#apps", DataTable).focus()
+                    self._q("#apps", DataTable).focus()
         except Exception:  # noqa: BLE001
             pass
         if result.timed_out:
@@ -2125,30 +2649,52 @@ class InventoryApp(App[None]):
             if not result:
                 return
             bundle = result["bundle"]
-            argv = build_import_cmd(bundle, result["rename"],
-                                    result["start"], bool(result["apply"]))
             if not result["apply"]:
+                argv = build_import_cmd(bundle, result["rename"],
+                                        result["start"], False)
                 self._run_command(argv, "import preview", False)
                 return
-            try:
-                manifest, problems, _legacy = core.read_bundle_manifest(bundle)
-            except Exception as exc:  # noqa: BLE001
-                self._log(exception_card(exc))
-                self.notify("cannot read the bundle manifest", severity="error")
-                return
-            if manifest is None or problems:
-                self._log(core.problem_text(
-                    "refusing this bundle",
-                    fields=[("bundle", bundle)], notes=problems or ["unreadable"]))
-                self.notify("bundle refused; see the log", severity="error")
-                return
-            target = result["rename"] or manifest.get("app") or ""
-            self._confirm_then_run(argv, "import", danger=True,
-                                   require_text=target)
+            self._precheck_import(bundle, result)
 
         screen = ImportScreen([], scanning=True)
         self.push_screen(screen, done)
         self._discover_bundles(screen)
+
+    @work(thread=True, group="bundle-info", exclusive=True)
+    def describe_bundle(self, screen: ImportScreen, path: str, seq: int) -> None:
+        """Read a bundle manifest off the UI thread and fill the picker."""
+        try:
+            text = screen._describe(path)
+        except Exception:  # noqa: BLE001
+            text = "cannot read the bundle manifest"
+        try:
+            self.call_from_thread(screen.set_info, path, seq, text)
+        except Exception:  # noqa: BLE001 - dialog may have been closed
+            pass
+
+    @work(thread=True, group="import-check", exclusive=True)
+    def _precheck_import(self, bundle: str, result: Dict[str, Any]) -> None:
+        """Read/validate the manifest before opening the confirm dialog."""
+        self.call_from_thread(self._log, f"reading {bundle} ...")
+        self.call_from_thread(self.notify, "reading the bundle manifest…",
+                              severity="information")
+        try:
+            manifest, problems, _legacy = core.read_bundle_manifest(bundle)
+        except Exception as exc:  # noqa: BLE001
+            self.call_from_thread(self._log, exception_card(exc))
+            self.call_from_thread(self.notify, "cannot read the bundle manifest",
+                                  severity="error")
+            return
+        if manifest is None or problems:
+            self.call_from_thread(self._log, core.problem_text(
+                "refusing this bundle",
+                fields=[("bundle", bundle)], notes=problems or ["unreadable"]))
+            self.call_from_thread(self.notify, "bundle refused; see the log",
+                                  severity="error")
+            return
+        argv = build_import_cmd(bundle, result["rename"], result["start"], True)
+        target = result["rename"] or manifest.get("app") or ""
+        self.call_from_thread(self._confirm_then_run, argv, "import", True, target)
 
     @work(thread=True, group="bundles", exclusive=True)
     def _discover_bundles(self, screen: ImportScreen) -> None:
@@ -2211,12 +2757,19 @@ class InventoryApp(App[None]):
             self.config = dict(result["config"])
             self.config_path = result["path"]
             core.apply_config(self.config)
+            if not self._caddy_root_cli:
+                # Let config/CADDY_ROOT_DEFAULT + auto-detection decide, so a
+                # cleared or changed Caddy root takes effect immediately.
+                self.caddy_root = None
+            self._no_apps_prompted = False
+            self._caddy_prompted = False
+            self._missing_apps_prompted.clear()
             if hasattr(self.runner, "global_args"):
                 self.runner.global_args = self._global_args()
             self._apply_theme(self.config.get("theme") or "textual-dark")
             self._apply_log_height(self.config.get("log_height"))
             try:
-                self.query_one("#log", RichLog).max_lines = int(
+                self._q("#log", RichLog).max_lines = int(
                     self.config.get("log_lines") or 5000)
             except Exception:  # noqa: BLE001
                 pass
@@ -2286,7 +2839,7 @@ class InventoryApp(App[None]):
         app = self._selected_app()
         if not app or not self.snapshot:
             return
-        mine = [i for i in self.snapshot.issues if i.app == app.name]
+        mine = self.snapshot.issue_by_app.get(app.name, [])
         if not mine:
             self.notify("no issue to copy", severity="information")
             return
@@ -2314,7 +2867,7 @@ class InventoryApp(App[None]):
             self.theme = "textual-dark"
 
     def action_filter(self) -> None:
-        self.query_one("#filter", Input).focus()
+        self._q("#filter", Input).focus()
 
     def action_quit(self) -> None:
         if self._typing():
@@ -2330,17 +2883,20 @@ class InventoryApp(App[None]):
 
     # ---- error state ----------------------------------------------------
     def _show_error_state(self, card: str) -> None:
+        self._detail_cache.clear()
+        self._app_order = []
+        self._app_row_sig = {}
         self.selected_name = None
-        self.query_one("#apps", DataTable).clear()
-        self.query_one("#containers", DataTable).clear()
-        self.query_one("#volumes", DataTable).clear()
-        self.query_one("#domains", DataTable).clear()
+        self._q("#apps", DataTable).clear()
+        self._q("#containers", DataTable).clear()
+        self._q("#volumes", DataTable).clear()
+        self._q("#domains", DataTable).clear()
         self._update_detail()
-        self.query_one("#overview", Static).update(Text(card))
-        issues = self.query_one("#issues", RichLog)
+        self._q("#overview", Static).update(Text(card))
+        issues = self._q("#issues", RichLog)
         issues.clear()
         issues.write(Text(card))
-        self.query_one("#git", Static).update(Text("no data"))
+        self._q("#git", Static).update(Text("no data"))
 
 
 def main() -> int:

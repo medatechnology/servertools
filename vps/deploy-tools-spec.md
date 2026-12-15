@@ -260,14 +260,15 @@ generic app volumes. `migrate-db` is an alias.
 2. Refuse if any *other* container mounts the same volume (list them).
 3. Refuse if the bind dir exists and is not empty — **never merge** data.
 4. Free space on the target FS ≥ volume size × 1.15.
-5. Refuse if the tree cannot be fingerprinted (see verify).
+5. Refuse if the helper image needed to read/verify the volume is unavailable
+   (skipped only when `--verify=none` is explicit).
 
 Interactive runs that hit a failed preflight explain the blocker in plain
 language and offer to re-run with a different bind folder (all checks run
 again); non-interactive/`--yes` runs refuse safely and print the exact flags
 to resolve it. Mounts that are plumbing (`docker.sock`, `/etc`, `/dev`,
 `/proc`, `/run`, read-only config dirs, single-file mounts) are never treated
-as app data by `fix`/`move`/`export`.
+as app data by `fix`/`move`/`export`/`import`.
 
 ### Steps
 
@@ -277,12 +278,15 @@ as app data by `fix`/`move`/`export`.
    Preferred: `docker run --rm -v <vol>:/from:ro -v <target>:/to alpine \
    sh -c 'cp -a /from/. /to/ && sync'`
 3. **Verify before switching** — this is what makes it safe:
-   - `tar -C /from -cf - . | sha256sum` on the volume and on the copy
-     (inside alpine, so host permissions don't matter)
+   - one helper container mounts both trees and runs `diff -r /from /to`
+     (order-independent; a raw tar hash used to give false mismatches when
+     readdir order differed), with a host-side sorted tree fingerprint for
+     the ledger;
    - equal → proceed; mismatch → delete the copy, restart the original
-     service, mark `FAILED_VERIFY`, nothing lost.
-   - `--verify=size` compares `find | wc -l` + `du -sk` for volumes too big
-     to hash comfortably.
+     service, mark `FAILED_VERIFY`, nothing lost;
+   - `--verify=size` compares file count + exact byte total for volumes too
+     big to hash comfortably;
+   - `--verify=none` is explicit and skips verification (recorded as such).
 4. Ownership: `cp -a` already preserved it. DB engines additionally get
    `chown -R` to `DB_UID_GID[engine]`.
 5. Rewrite compose: `- <vol>:<target>` → `- <abs bind dir>:<target>`; drop
@@ -514,22 +518,55 @@ one file, and always lands on the standard layout.
 Nothing is stopped, rewritten or deleted unless `--stop` is passed (then the
 app is stopped for a frozen snapshot and started again at the end).
 
-Staging tree, then one `tar.gz`:
+Staging tree, then one `tar.gz` (manifest is the **first** member so a picker
+can describe a multi-GB bundle without decompressing the payload):
 
 ```text
-deploy-tools.bundle.json  app, compose_file, containers, domains, old→new path map,
-                          per-dir checksums, payload sizes, env_included, git
+deploy-tools.bundle.json  manifest: app, layout 2, fingerprint "tree-v2",
+                          compose_file, containers, domains, per-payload
+                          checksums/sizes, env_included, skipped mounts, git
                           (remote/branch/commit/included; never a token)
-service/                 the compose dir (.env included unless --no-env);
-                         data dirs living inside it are excluded (they go to data/)
-data/<name>/...          whole directory OR single-file bind mounts, copied with `cp -a`
-data/<volname>/...       named volumes: alpine `cp -a` copy (same code as migrate-vol),
-                         verified against the volume tree hash — never migrated,
-                         never deleted, the source volume is untouched
-caddy/<app>.caddy        the app's site file
-caddy/Caddyfile.inline   the whole monolith when the app is defined inline
+service/                  the compose dir (.env included unless --no-env);
+                          data dirs living inside it are excluded (they go to data/)
+data/<container>/<dir>/   whole writable data directory; the container name
+                          keeps two "data" dirs apart. Read-only config,
+                          single-file/device and plumbing binds are NOT
+                          bundled (see the exceptions bullet below).
+data/<container>/<vol>/   named volume: alpine `cp -a` copy (same code as
+                          migrate-vol), verified with an order-independent
+                          `diff -r` inside one helper container; never migrated,
+                          never deleted, the source volume is untouched. The
+                          volume entry also records the compose top-level `key`
+                          so import can rewrite the right `- key:/path` line.
+caddy/<app>.caddy         the app's site file
+caddy/Caddyfile.inline    the whole monolith when the app is defined inline
 ```
 
+- Data layout is `data/<container>/<dir|volume>`; import maps it 1:1 to
+  `/opt/dockdata/<app>/<container>/<dir|volume>`. Old v1 bundles with the flat
+  `data/<name>` layout are still accepted (targets get a deterministic `-2`
+  suffix if two entries would collide).
+- Services that currently have **no container** (`docker compose down`, never
+  started) are read from the normalized compose and their binds/named volumes
+  are still copied. Mounts that cannot be bundled (plumbing paths, read-only
+  config mounts, single-file/device mounts, missing sources, an anonymous
+  volume with no container) are listed in the manifest's `skipped` array and
+  printed, so "everything" is explicit.
+- Bind exceptions are exactly the ones issue detection uses (`is_data_bind`):
+  system prefixes (`/etc`, `/dev`, `/proc`, `/sys`, `/boot`, `/usr`, `/bin`,
+  `/sbin`, `/lib*`, `/run`, `/var/run`, `/var/lib/docker`,
+  `/var/lib/containerd`), `.sock` paths/targets, any read-only mount, and any
+  single-file/device mount. The docker socket and timezone mounts
+  (`/etc/localtime`, `/usr/share/zoneinfo`, etc.) therefore never leave the
+  host, are never rewritten, and are reported in `skipped`. New manifests
+  mark this as `special_binds: data-only`; import leaves such binds untouched
+  (older v1 bundles keep their legacy behavior so they still deliver what
+  they carried).
+- Checksums are a sorted tree fingerprint (path + type + mode + size +
+  content hash), so a faithful copy on another filesystem no longer looks
+  "corrupted" because readdir order changed. v1's order-sensitive tar hash is
+  still read for old bundles: if it differs, import warns and continues
+  because the gzip archive itself is intact; re-export for a strict check.
 - The manifest name is deliberately tool-specific. A generic
   `manifest.json` is a common app filename, so this tool never writes one
   into a service directory. Old bundles with `manifest.json` are still read
@@ -558,10 +595,21 @@ caddy/Caddyfile.inline   the whole monolith when the app is defined inline
    `/opt/dockdata/caddy/sites-enabled/<name>.caddy`.
 3. Refuses if any target exists and is not empty — **never merge**.
 4. Extracts to a temp dir (member-escape check first), verifies every payload
-   dir against the manifest checksums, then `cp -a` into place.
+   dir against the manifest checksums, then `cp -a` into place. v2 checksums
+   are strict; a v1 order-sensitive checksum that differs is a warning (the
+   gzip archive is intact), never a false "corrupted" refusal.
 5. Rewrites the source's absolute paths (compose, `.env`, top-level `.caddy`)
-   to this host's paths; named volumes become host bind mounts via
-   `edit_compose_bindmount` (the top-level `volumes:` entry is dropped).
+   to this host's paths. Relative spellings of data that lived in the project
+   (`./data`, `../data`) are rewritten too. Binds that issue detection calls
+   config/plumbing (docker socket, `/etc/localtime`/zoneinfo, other `/etc`,
+   `/run`, `/dev`, `.sock`, read-only or single-file mounts) are never in a
+   data-only bundle. Plumbing binds are left alone in every bundle; read-only
+   and single-file binds are left alone for data-only bundles (older v1
+   bundles keep their legacy delivery so files they carried are not lost).
+   Named volumes become host bind mounts via `edit_compose_bindmount`,
+   which understands the compose key, the effective Docker name, short/long
+   syntax and anonymous volumes; the top-level `volumes:` entry is dropped
+   when nothing references it.
 6. Caddy: site file goes to `sites-enabled/` when the standard root exists;
    otherwise it stays next to the compose dir with the exact path printed.
    A monolithic Caddyfile is written as `Caddyfile.bundled` — **never**
@@ -571,7 +619,8 @@ caddy/Caddyfile.inline   the whole monolith when the app is defined inline
    caddy is never reloaded automatically.
 
 `--rename=NEW` restores under a different app name: service keys,
-`container_name`, `depends_on`/aliases and caddy upstreams are rewritten
+`container_name`, `depends_on`/aliases, caddy upstreams and the
+`/opt/dockdata/<app>/<container>/...` data dirs are rewritten
 `<old>_*` → `<new>_*` after the restore.
 
 ```text
@@ -642,10 +691,10 @@ Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
   of the height by default; `Ctrl+↑`/`Ctrl+↓` resize it and persist
   `log_height`.
 - Actions (footer uses plain labels): refresh, health check (doctor), git
-  check, network, volume→folder, backup (export), restore (import), repair
-  (fix), settings, help (`h` or `?`) and a command palette for every
-  subcommand. The help page explains what each action is for, the safety model
-  and where config/audit/cache live.
+  check, network, volume→folder, export, import, repair (fix), settings, help
+  (`h` or `?`) and a command palette for every subcommand. The help page
+  explains what each action is for, the safety model and where
+  config/audit/cache live.
 - Import shows a picker of the bundles found in `/opt/docker/backup`,
   `~/bundles`, `~/backup` and the cwd (newest first, app/date/size), plus a
   manifest summary; a path can still be typed.
@@ -659,9 +708,15 @@ Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
   `--yes`.
 - **Resilience:** stale-on-failure keeps the last good inventory; partial data
   stays visible (Caddy missing, broken compose, missing network, unknown
-  volume size); tiny terminals show a resize warning; Textual missing/old
-  exits 2 with an install card; child timeout/cancel is reported and the UI
-  recovers.
+  volume size); tiny terminals show a resize warning; child timeout/cancel is
+  reported and the UI recovers. When something cannot be found the TUI asks
+  instead of silently quitting: Docker/inventory failure (Retry/Settings/Quit),
+  no apps (locate folder/Settings/Retry/Continue), missing Caddyfile (locate
+  it/Settings/Continue), an app marked `NO_COMPOSE` (locate folder/Settings/
+  Continue). Locating a path validates it, saves it when possible and
+  refreshes immediately. Textual missing/old shows an install card and, in an
+  interactive terminal, offers to install and restart; non-interactive runs
+  still exit 2. A missing `deploy-tools.py` asks for its path on a TTY.
 - **No modal dead ends:** dialogs close with `Esc` (help also `q`/`h`/`Enter`),
   their buttons, or a click on the dimmed background. A last-resort app-level
   `Esc` handler closes a modal whose focused widget swallowed the key, and
@@ -670,7 +725,8 @@ Textual 8.2.8 UI over the same core; the CLI stays stdlib-only.
   visible), and the modal safety paths are covered by the headless tests.
 - **Settings:** Caddy root, extra service roots, data root, command timeout,
   log lines, log pane height, extra bundle folders, compose cache on/off,
-  theme, dry-run default, audit toggle. No secrets.
+  theme, dry-run default, audit toggle. Saving applies roots immediately and
+  refreshes. No secrets.
 - **Security:** argv arrays only (no shell), Rich `Text` rendering strips ANSI
   and control characters, logs/audit redact PATs and credential URLs.
 - See `TUI.md` for keys, states, and operations.
@@ -704,8 +760,12 @@ The read-only inventory is unchanged in output but much cheaper:
   venv/site-packages, `__pycache__`).
 - The TUI shows the refresh duration and reuses the same caches across
   refreshes; the fix loop benefits from them too. Bundle-picker scans run in a
-  worker (the dialog opens immediately), only the visible detail tab is
-  re-rendered on selection changes, and filter input is debounced.
+  worker (the dialog opens immediately), filter input is debounced, and detail
+  renders are cached per snapshot/app/tab; hidden tabs render lazily.
+- TUI snapshot data is indexed once (issues by app, err/warn counts, volumes
+  by app, domain rows, search text), the app table updates only changed rows,
+  and unchanged refreshes do no table work. Measured on 800 apps x 40k issues:
+  populate 3.2s -> ~2ms, no-change refresh 2.7s -> ~20ms.
 
 Audit: `~/.local/state/deploy-tools/audit.jsonl` (or `$XDG_STATE_HOME`,
 `INVENTORY_AUDIT_LOG`), 0600, one redacted JSON line per action

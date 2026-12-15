@@ -441,6 +441,61 @@ def main():
         check("long syntax applied", ok2, text2)
         check("long syntax type bind", "type: bind" in text2, text2)
         check("long syntax source", "source: /opt/dockdata/app/db2" in text2, text2)
+
+        # Docker reports `app_data`, compose says `data:` with a name override.
+        cf3 = os.path.join(tmp, "compose3.yml")
+        with open(cf3, "w") as f:
+            f.write("services:\n  db:\n    volumes:\n"
+                    "      - data:/var/lib/z\nvolumes:\n  data:\n"
+                    "    name: app_data\n")
+        ok3 = inv.edit_compose_bindmount(
+            cf3, "db", "/var/lib/z", "app_data", "/opt/dockdata/app/db3",
+            yes=True, dry_run=False, vol_key="data", project="app")
+        text3 = open(cf3).read()
+        check("compose key rewrite applied", ok3, text3)
+        check("compose key rewrite path",
+              "/opt/dockdata/app/db3:/var/lib/z" in text3, text3)
+
+        # Anonymous short-syntax volume: `- /data` (only the right service).
+        cf4 = os.path.join(tmp, "compose4.yml")
+        with open(cf4, "w") as f:
+            f.write("services:\n  a:\n    volumes:\n      - /srv/data\n"
+                    "  b:\n    volumes:\n      - /srv/data\n")
+        ok4 = inv.edit_compose_bindmount(
+            cf4, "a", "/srv/data", "a" * 64, "/opt/dockdata/app/a/data",
+            yes=True, dry_run=False)
+        text4 = open(cf4).read()
+        check("anonymous short rewrite applied", ok4, text4)
+        check("anonymous short rewrite is service-scoped",
+              text4.count("/opt/dockdata/app/a/data:/srv/data") == 1, text4)
+        check("other service's anonymous volume untouched",
+              "- /srv/data" in text4, text4)
+
+        # Anonymous long syntax: type: volume + target, no source.
+        cf5 = os.path.join(tmp, "compose5.yml")
+        with open(cf5, "w") as f:
+            f.write("services:\n  a:\n    volumes:\n      - type: volume\n"
+                    "        target: /srv/data\n")
+        ok5 = inv.edit_compose_bindmount(
+            cf5, "a", "/srv/data", "b" * 64, "/opt/dockdata/app/a/data",
+            yes=True, dry_run=False)
+        text5 = open(cf5).read()
+        check("anonymous long rewrite applied", ok5, text5)
+        check("anonymous long source inserted",
+              "source: /opt/dockdata/app/a/data" in text5, text5)
+
+        # Whole-entry quote: - "data:/path" (valid compose YAML).
+        cf6 = os.path.join(tmp, "compose6.yml")
+        with open(cf6, "w") as f:
+            f.write('services:\n  db:\n    volumes:\n'
+                    '      - "data:/var/lib/q:ro"\nvolumes:\n  data:\n')
+        ok6 = inv.edit_compose_bindmount(
+            cf6, "db", "/var/lib/q", "app_data", "/opt/dockdata/app/db6",
+            yes=True, dry_run=False, vol_key="data", project="app")
+        text6 = open(cf6).read()
+        check("quoted short rewrite applied", ok6, text6)
+        check("quoted short rewrite keeps the quote",
+              '"/opt/dockdata/app/db6:/var/lib/q:ro"' in text6, text6)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -480,7 +535,7 @@ def main():
 
     print("bundle: manifest name / validation / paths")
     man = {
-        "format": inv.BUNDLE_FORMAT, "version": inv.BUNDLE_VERSION, "app": "shop",
+        "format": inv.BUNDLE_FORMAT, "version": 1, "app": "shop",
         "compose_file": "compose.yml", "service_root": "/home/me/deploy/shop",
         "containers": [
             {"name": "shop_db_prod", "service": "db",
@@ -516,6 +571,165 @@ def main():
     check("--rename moves the container data dirs too",
           eqp(dsts3.get("data/shop_pg"), "/opt/dockdata/shop2/shop2_db_prod/shop_pg"), dsts3)
 
+    man2 = {
+        "format": inv.BUNDLE_FORMAT, "version": inv.BUNDLE_VERSION,
+        "layout": inv.BUNDLE_LAYOUT, "fingerprint": inv.BUNDLE_FINGERPRINT,
+        "app": "shop", "compose_file": "compose.yml",
+        "service_root": "/home/me/deploy/shop",
+        "containers": [
+            {"name": "shop_db_prod", "service": "db", "binds": [],
+             "volumes": [{"name": "shop_pg", "target": "/var/lib/postgresql/data",
+                          "bundle": "data/shop_db_prod/shop_pg", "key": "pg"}]},
+            {"name": "shop_fe_prod", "service": "fe",
+             "binds": [{"orig": "/home/me/deploy/shop/public", "target": "/srv",
+                        "bundle": "data/shop_fe_prod/public"}],
+             "volumes": []},
+        ],
+    }
+    check("v2 manifest valid", inv.validate_manifest(man2) == [],
+          inv.validate_manifest(man2))
+    _svc2, d2 = inv.bundle_targets(man2, "shop", "/opt/docker", "/opt/dockdata")
+    check("v2 volume target is app/container/volume",
+          eqp(d2.get("data/shop_db_prod/shop_pg"),
+              "/opt/dockdata/shop/shop_db_prod/shop_pg"), d2)
+    check("v2 bind target is app/container/dir",
+          eqp(d2.get("data/shop_fe_prod/public"),
+              "/opt/dockdata/shop/shop_fe_prod/public"), d2)
+    rw2 = inv.bundle_rewrite_map(man2, "shop", "/opt/docker", "/opt/dockdata")
+    check("v2 rewrites the relative ./data spelling",
+          eqp(rw2.get("./public"),
+              "/opt/dockdata/shop/shop_fe_prod/public"), rw2)
+    collide = json.loads(json.dumps(man2))
+    collide["containers"] = [{
+        "name": "shop_fe_prod", "service": "fe",
+        "binds": [
+            {"orig": "/a/data", "target": "/a", "bundle": "data/shop_fe_prod/data"},
+            {"orig": "/b/data", "target": "/b", "bundle": "data/shop_fe_prod/data-2"},
+        ], "volumes": []}]
+    _sc, dc = inv.bundle_targets(collide, "shop", "/opt/docker", "/opt/dockdata")
+    check("same-basename data dirs never collide",
+          len(set(dc.values())) == 2, dc)
+
+    print("bundle: issue-detection exceptions are not data")
+    tmp = mkdtemp()
+    try:
+        f = os.path.join(tmp, "one.conf")
+        with open(f, "w") as fh:
+            fh.write("x\n")
+        ro_dir = os.path.join(tmp, "config")
+        os.makedirs(ro_dir)
+        check("docker socket is plumbing",
+              "plumbing" in inv.bind_skip_reason(
+                  "/var/run/docker.sock", "/var/run/docker.sock", True))
+        check("/etc/localtime is plumbing",
+              "plumbing" in inv.bind_skip_reason(
+                  "/etc/localtime", "/etc/localtime", True))
+        check("read-only dir is config",
+              "read-only" in inv.bind_skip_reason(ro_dir, "/config", False))
+        check("single file is config",
+              "single-file" in inv.bind_skip_reason(f, "/config", True))
+        rw_dir = os.path.join(tmp, "data")
+        os.makedirs(rw_dir)
+        check("writable directory is data",
+              inv.bind_skip_reason(rw_dir, "/data", True) == "")
+        matrix = [
+            ("/var/run/docker.sock", "/var/run/docker.sock", True),
+            ("/run/docker.sock", "/run/docker.sock", True),
+            ("/etc/localtime", "/etc/localtime", True),
+            ("/etc/timezone", "/etc/timezone", True),
+            ("/usr/share/zoneinfo", "/usr/share/zoneinfo", True),
+            ("/var/lib/docker", "/var/lib/docker", True),
+            ("/var/lib/containerd", "/var/lib/containerd", True),
+            ("/dev/null", "/dev/null", True),
+            ("/proc", "/proc", True),
+            ("/sys", "/sys", True),
+            ("/boot", "/boot", True),
+            ("/bin", "/bin", True),
+            ("/sbin", "/sbin", True),
+            ("/lib", "/lib", True),
+            ("/lib32", "/lib32", True),
+            ("/lib64", "/lib64", True),
+            (rw_dir, "/var/run/x.sock", True),
+            (ro_dir, "/config", True),
+            (f, "/config", True),
+            (rw_dir, "/data", True),
+            ("/nonexistent/data", "/data", True),
+            ("", "", True),
+        ]
+        mismatches = [
+            (h, t, rw) for h, t, rw in matrix
+            if bool(inv.bind_skip_reason(h, t, rw)) != inv.is_special_bind(h, t, rw)
+        ]
+        check("export skip matches issue detection exactly", not mismatches,
+              mismatches)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    special_man = json.loads(json.dumps(man2))
+    special_man["special_binds"] = "data-only"
+    special_man["containers"] = [{
+        "name": "shop_fe_prod", "service": "fe",
+        "binds": [
+            {"orig": "/srv/app/data", "target": "/data",
+             "bundle": "data/shop_fe_prod/data", "rw": True, "kind": "dir"},
+            {"orig": "/srv/app/conf", "target": "/config",
+             "bundle": "data/shop_fe_prod/conf", "rw": False, "kind": "dir"},
+            {"orig": "/srv/app/one.conf", "target": "/etc/one.conf",
+             "bundle": "data/shop_fe_prod/one.conf", "rw": True,
+             "kind": "file"},
+            {"orig": "/var/run/docker.sock", "target": "/var/run/docker.sock",
+             "bundle": "data/shop_fe_prod/docker.sock", "rw": True,
+             "kind": "dir"},
+            {"orig": "/etc/localtime", "target": "/etc/localtime",
+             "bundle": "data/shop_fe_prod/localtime", "rw": True,
+             "kind": "file"},
+        ], "volumes": []}]
+    _ss, dspecial = inv.bundle_targets(special_man, "shop",
+                                       "/opt/docker", "/opt/dockdata")
+    check("data-only manifest keeps only the data bind",
+          list(dspecial) == ["data/shop_fe_prod/data"], dspecial)
+    legacy_man = json.loads(json.dumps(special_man))
+    legacy_man.pop("special_binds", None)
+    _sl, dlegacy = inv.bundle_targets(legacy_man, "shop",
+                                      "/opt/docker", "/opt/dockdata")
+    check("legacy bundle still carries its config binds",
+          "data/shop_fe_prod/conf" in dlegacy
+          and "data/shop_fe_prod/one.conf" in dlegacy, dlegacy)
+    check("plumbing is left alone even in legacy bundles",
+          "data/shop_fe_prod/docker.sock" not in dlegacy
+          and "data/shop_fe_prod/localtime" not in dlegacy, dlegacy)
+
+    print("fingerprint: stable across copy order, sensitive to content")
+    tmp = mkdtemp()
+    try:
+        a = os.path.join(tmp, "a")
+        b = os.path.join(tmp, "b")
+        for root, names in ((a, ["x.txt", "y.txt", "sub"]),
+                            (b, ["sub", "y.txt", "x.txt"])):
+            os.makedirs(os.path.join(root, "sub"))
+            for name in names:
+                p = os.path.join(root, name, "f.txt") if name == "sub" \
+                    else os.path.join(root, name)
+                with open(p, "w") as f:
+                    f.write("same\n")
+        fa = inv.dir_fingerprint(a, "hash")
+        fb = inv.dir_fingerprint(b, "hash")
+        check("fingerprint ignores copy order", fa and fa == fb, (fa, fb))
+        with open(os.path.join(b, "y.txt"), "w") as f:
+            f.write("changed\n")
+        check("fingerprint notices changed content",
+              inv.dir_fingerprint(b, "hash") != fa)
+        os.chmod(os.path.join(b, "x.txt"), 0o600)
+        check("fingerprint notices changed mode",
+              inv.dir_fingerprint(b, "hash") != fa)
+        check("size fingerprint is deterministic",
+              inv.dir_fingerprint(a, "size") == inv.dir_fingerprint(a, "size"),
+              inv.dir_fingerprint(a, "size"))
+        check("verify none returns no fingerprint",
+              inv.dir_fingerprint(a, "none") is None)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
     print("bundle: tar round-trip + escape guard")
     tmp = mkdtemp()
     try:
@@ -547,7 +761,7 @@ def main():
         new = hits[0] if hits else ""
         for old in sorted(rw, key=len, reverse=True):
             new = new.replace(old, rw[old])
-        check("restored compose points at the new data dir",
+        check("imported compose points at the new data dir",
               "/opt/dockdata/shop/shop_fe_prod/public:/srv" in new.replace("\\", "/"), new)
 
         legacy_bundle = os.path.join(tmp, "legacy.tar.gz")
@@ -577,18 +791,206 @@ def main():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    print("export/import: no false corruption + consistent data layout")
+    tmp = mkdtemp()
+    old_ledger = inv.LEDGER_PATH
+    old_hint = inv.caddy_reload_hint
+    try:
+        inv.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+        inv.caddy_reload_hint = lambda: "reload caddy"
+        src = os.path.join(tmp, "src", "shop")
+        os.makedirs(os.path.join(src, "data"))
+        with open(os.path.join(src, "data", "keep.txt"), "w") as f:
+            f.write("the data that must survive\n")
+        with open(os.path.join(src, "compose.yml"), "w") as f:
+            f.write("services:\n  web:\n    image: nginx:1.27\n"
+                    "    volumes:\n      - ./data:/srv/data\n")
+        ci = inv.ContainerInfo(
+            name="shop_web_1", service="web", image="nginx:1.27",
+            state="running", status_text="",
+            bind_mounts=[(os.path.join(src, "data"), "/srv/data")])
+        app = inv.AppInfo(name="shop", service_root=src,
+                          compose_file=os.path.join(src, "compose.yml"),
+                          containers=[ci])
+        app.compose_services = {"web": {"volumes": [
+            {"type": "bind", "source": os.path.join(src, "data"),
+             "target": "/srv/data"}]}}
+        out = os.path.join(tmp, "out")
+        os.makedirs(out)
+        ea = inv.argparse.Namespace(app="shop", out=out, no_env=False,
+                                    stop=False, verify="hash", dry_run=False,
+                                    with_git=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            erc = inv.cmd_export(ea, {}, [app])
+        check("round-trip export succeeds", erc == 0, erc)
+        bundles = [n for n in os.listdir(out) if n.endswith(".tar.gz")]
+        bundle = os.path.join(out, bundles[0]) if bundles else ""
+        em, eprobs, _ = inv.read_bundle_manifest(bundle) if bundle else (None, [], False)
+        check("round-trip manifest is valid", em is not None and not eprobs, eprobs)
+        tgt = os.path.join(tmp, "target")
+        os.makedirs(tgt)
+        ia = inv.argparse.Namespace(
+            bundle=bundle, rename=None, start=False,
+            service_root=os.path.join(tgt, "docker"),
+            data_root=os.path.join(tgt, "dockdata"),
+            dry_run=False, yes=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            irc = inv.cmd_import(ia, {"caddy_root": None}, [])
+        check("round-trip import succeeds (not 'corrupted')", irc == 0, irc)
+        compose_text = open(os.path.join(
+            tgt, "docker", "shop", "compose.yml")).read()
+        expected = os.path.join(tgt, "dockdata", "shop",
+                                "shop_web_1", "data")
+        check("relative bind rewritten to the standard data path",
+              expected + ":/srv/data" in compose_text, compose_text)
+        check("old relative bind is gone", "./data:/srv/data" not in compose_text,
+              compose_text)
+        check("data file survived",
+              os.path.isfile(os.path.join(expected, "keep.txt")))
+        with contextlib.redirect_stdout(io.StringIO()):
+            irc2 = inv.cmd_import(ia, {"caddy_root": None}, [])
+        check("re-import refuses to merge", irc2 != 0, irc2)
+    finally:
+        inv.LEDGER_PATH = old_ledger
+        inv.caddy_reload_hint = old_hint
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("export/import: plumbing/config binds are left alone")
+    tmp = mkdtemp()
+    old_ledger = inv.LEDGER_PATH
+    old_hint = inv.caddy_reload_hint
+    try:
+        inv.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+        inv.caddy_reload_hint = lambda: "reload caddy"
+        src = os.path.join(tmp, "src", "shop")
+        os.makedirs(os.path.join(src, "data"))
+        with open(os.path.join(src, "data", "keep.txt"), "w") as f:
+            f.write("data\n")
+        outside = os.path.join(tmp, "outside")
+        os.makedirs(os.path.join(outside, "conf"))
+        with open(os.path.join(outside, "conf", "c.conf"), "w") as f:
+            f.write("config\n")
+        one = os.path.join(outside, "one.conf")
+        with open(one, "w") as f:
+            f.write("one\n")
+        with open(os.path.join(src, "compose.yml"), "w") as f:
+            f.write("services:\n  web:\n    image: nginx:1.27\n"
+                    "    volumes:\n"
+                    "      - ./data:/srv/data\n"
+                    f"      - {outside}/conf:/config:ro\n"
+                    f"      - {one}:/one.conf\n"
+                    "      - /etc/localtime:/etc/localtime:ro\n"
+                    "      - /var/run/docker.sock:/var/run/docker.sock\n")
+        binds = [
+            (os.path.join(src, "data"), "/srv/data"),
+            (os.path.join(outside, "conf"), "/config"),
+            (one, "/one.conf"),
+            ("/etc/localtime", "/etc/localtime"),
+            ("/var/run/docker.sock", "/var/run/docker.sock"),
+        ]
+        rw = {binds[0][0]: True, binds[1][0]: False, binds[2][0]: True,
+              binds[3][0]: True, binds[4][0]: True}
+        ci = inv.ContainerInfo(
+            name="shop_web_1", service="web", image="nginx:1.27",
+            state="running", status_text="", bind_mounts=binds, bind_rw=rw)
+        app = inv.AppInfo(name="shop", service_root=src,
+                          compose_file=os.path.join(src, "compose.yml"),
+                          containers=[ci])
+        app.compose_services = {"web": {"volumes": [
+            {"type": "bind", "source": binds[0][0], "target": "/srv/data"},
+            {"type": "bind", "source": binds[1][0], "target": "/config",
+             "read_only": True},
+            {"type": "bind", "source": binds[2][0], "target": "/one.conf"},
+            {"type": "bind", "source": binds[3][0], "target": "/etc/localtime",
+             "read_only": True},
+            {"type": "bind", "source": binds[4][0],
+             "target": "/var/run/docker.sock"}]}}
+        out = os.path.join(tmp, "out")
+        os.makedirs(out)
+        ea = inv.argparse.Namespace(app="shop", out=out, no_env=False,
+                                    stop=False, verify="hash", dry_run=False,
+                                    with_git=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            erc = inv.cmd_export(ea, {}, [app])
+        check("exception export succeeds", erc == 0, erc)
+        bundles = [n for n in os.listdir(out) if n.endswith(".tar.gz")]
+        bundle = os.path.join(out, bundles[0]) if bundles else ""
+        em, eprobs, _ = inv.read_bundle_manifest(bundle) if bundle else (None, [], False)
+        check("exception manifest is valid", em is not None and not eprobs, eprobs)
+        if em:
+            ibinds = [b for c in em.get("containers") or []
+                      for b in c.get("binds") or []]
+            check("only the real data bind is exported",
+                  [b["orig"] for b in ibinds] == [binds[0][0]], ibinds)
+            reasons = [s.get("reason") or "" for s in em.get("skipped") or []]
+            check("read-only config is skipped as config",
+                  any("read-only" in r for r in reasons), reasons)
+            check("single-file config is skipped as config",
+                  any("single-file" in r for r in reasons), reasons)
+            check("socket and timezone are skipped as plumbing",
+                  sum("plumbing" in r for r in reasons) >= 2, reasons)
+            check("manifest marks data-only bind policy",
+                  em.get("special_binds") == "data-only",
+                  em.get("special_binds"))
+        tgt = os.path.join(tmp, "target")
+        os.makedirs(tgt)
+        ia = inv.argparse.Namespace(
+            bundle=bundle, rename=None, start=False,
+            service_root=os.path.join(tgt, "docker"),
+            data_root=os.path.join(tgt, "dockdata"),
+            dry_run=False, yes=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            irc = inv.cmd_import(ia, {"caddy_root": None}, [])
+        check("exception import succeeds", irc == 0, irc)
+        compose_text = open(os.path.join(
+            tgt, "docker", "shop", "compose.yml")).read()
+        check("data bind was rewritten",
+              os.path.join(tgt, "dockdata", "shop", "shop_web_1",
+                           "data") + ":/srv/data" in compose_text,
+              compose_text)
+        check("read-only config path is left unchanged",
+              os.path.join(outside, "conf") + ":/config:ro" in compose_text,
+              compose_text)
+        check("single-file config path is left unchanged",
+              one + ":/one.conf" in compose_text, compose_text)
+        check("timezone and docker socket are left unchanged",
+              "/etc/localtime:/etc/localtime:ro" in compose_text
+              and "/var/run/docker.sock:/var/run/docker.sock" in compose_text,
+              compose_text)
+        data_root = os.path.join(tgt, "dockdata", "shop", "shop_web_1")
+        check("only data landed under dockdata",
+              os.path.isdir(os.path.join(data_root, "data"))
+              and not os.path.exists(os.path.join(data_root, "conf"))
+              and not os.path.exists(os.path.join(data_root, "one.conf")),
+              os.listdir(data_root) if os.path.isdir(data_root) else None)
+    finally:
+        inv.LEDGER_PATH = old_ledger
+        inv.caddy_reload_hint = old_hint
+        shutil.rmtree(tmp, ignore_errors=True)
+
     print("git: local facts + redaction")
     tmp = mkdtemp()
     try:
         gd = os.path.join(tmp, ".git")
         os.makedirs(os.path.join(gd, "refs", "heads"))
+        os.makedirs(os.path.join(gd, "objects"))
         with open(os.path.join(gd, "config"), "w") as f:
             f.write('[remote "origin"]\n\turl = https://token@example.com/a/b.git\n')
         with open(os.path.join(gd, "HEAD"), "w") as f:
             f.write("ref: refs/heads/main\n")
         with open(os.path.join(gd, "refs", "heads", "main"), "w") as f:
             f.write("1a2b3c4d5e6f7890\n")
-        gi = inv.git_info(tmp)
+        # The test tree lives inside this repo; stop git from walking up and
+        # reporting the outer repository's HEAD.
+        old_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+        os.environ["GIT_CEILING_DIRECTORIES"] = tmp
+        try:
+            gi = inv.git_info(tmp)
+        finally:
+            if old_ceiling is None:
+                os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+            else:
+                os.environ["GIT_CEILING_DIRECTORIES"] = old_ceiling
         check("git info found", gi is not None, gi)
         check("git remote read", "example.com/a/b.git" in gi["remote"], gi)
         check("git branch read", gi["branch"] == "main", gi)
@@ -728,9 +1130,21 @@ def main():
             f.write("services:\n  fe:\n    image: nginx:1.27\n")
         with open(os.path.join(src, ".env"), "w") as f:
             f.write("SECRET=x\n")
+        for sub in ("a/data", "b/data"):
+            os.makedirs(os.path.join(src, sub))
+            with open(os.path.join(src, sub, "f.txt"), "w") as f:
+                f.write(sub + "\n")
+        c1 = inv.ContainerInfo(
+            name="shop_fe_1", service="fe", image="nginx:1.27",
+            state="running", status_text="",
+            bind_mounts=[(os.path.join(src, "a/data"), "/a")])
+        c2 = inv.ContainerInfo(
+            name="shop_db_1", service="db", image="postgres:16",
+            state="running", status_text="",
+            bind_mounts=[(os.path.join(src, "b/data"), "/b")])
         app = inv.AppInfo(name="shop", service_root=src,
                           compose_file=os.path.join(src, "compose.yml"),
-                          containers=[])
+                          containers=[c1, c2])
         args = inv.argparse.Namespace(app="shop", out=tmp, no_env=False, stop=False,
                                       verify="none", dry_run=True, with_git=False)
         out = io.StringIO()
@@ -750,13 +1164,28 @@ def main():
         if bundles:
             with tarfile.open(os.path.join(tmp, bundles[0])) as t:
                 names = t.getnames()
-                mdata = t.extractfile("./" + inv.BUNDLE_MANIFEST)
+                mem = next((x for x in t.getmembers()
+                            if x.name.lstrip("./") == inv.BUNDLE_MANIFEST), None)
+                mdata = t.extractfile(mem) if mem else None
                 mtext = mdata.read().decode() if mdata else ""
             check("export has tool manifest",
                   any(n.endswith(inv.BUNDLE_MANIFEST) for n in names), names[:5])
+            check("export manifest is the first member",
+                  names and names[0].lstrip("./") == inv.BUNDLE_MANIFEST, names[:3])
             check("export excluded .git", not any(".git" in n for n in names), names[:5])
             check("export manifest does not leak the PAT", "token@" not in mtext,
                   mtext[:200])
+            if mtext:
+                em = json.loads(mtext)
+                rels = [b["bundle"] for c in em["containers"]
+                        for b in c["binds"]]
+                check("export names data per container",
+                      rels == ["data/shop_fe_1/data", "data/shop_db_1/data"],
+                      rels)
+                check("export writes the v2 layout marker",
+                      em.get("layout") == inv.BUNDLE_LAYOUT
+                      and em.get("fingerprint") == inv.BUNDLE_FINGERPRINT,
+                      (em.get("layout"), em.get("fingerprint")))
         check("export left the source .git alone",
               os.path.isfile(os.path.join(src, ".git", "config")))
     except Exception as e:  # noqa: BLE001
@@ -766,7 +1195,7 @@ def main():
         inv.tempfile.mkdtemp = old_mk
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print("import: dry-run and real restore (no docker needed)")
+    print("import: dry-run and real import (no docker needed)")
     tmp = mkdtemp()
     old_copy = inv.copy_any
     old_mk = inv.tempfile.mkdtemp
@@ -880,7 +1309,7 @@ def main():
         check("failed import explains rollback", "rollback" in err.getvalue().lower(),
               err.getvalue())
     except Exception as e:  # noqa: BLE001
-        check("import restore", False, repr(e))
+        check("import", False, repr(e))
     finally:
         inv.copy_any = old_copy
         inv.tempfile.mkdtemp = old_mk
@@ -993,6 +1422,7 @@ def main():
     try:
         gd = os.path.join(tmp, ".git")
         os.makedirs(os.path.join(gd, "refs", "heads"))
+        os.makedirs(os.path.join(gd, "objects"))
         with open(os.path.join(gd, "config"), "w") as f:
             f.write('[remote "origin"]\n\turl = https://example.com/a.git\n')
         with open(os.path.join(gd, "HEAD"), "w") as f:

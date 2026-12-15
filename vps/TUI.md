@@ -12,8 +12,11 @@ python3 deploy-tools-tui.py --caddy-root /opt/dockdata/caddy
 python3 deploy-tools-tui.py --services-dir /srv/apps
 ```
 
-The UI refuses to start with a problem card if Textual is missing or is not
-8.2.x. The CLI still works normally without Textual.
+If Textual is missing or not 8.2.x, the launcher prints a problem card and, in
+an interactive terminal, asks whether to install the supported version and then
+restarts itself. Declining (or a non-interactive run) exits 2. If
+`deploy-tools.py` is not next to the TUI, it asks for its path. The CLI still
+works normally without Textual.
 
 ## What it shows
 
@@ -25,7 +28,8 @@ The UI refuses to start with a problem card if Textual is missing or is not
   height is saved to the config (`log_height`).
 - Settings: Caddy root, extra service roots, data root, command timeout, log
   lines, log pane height, extra bundle folders, compose cache on/off, theme,
-  dry-run default, audit on/off.
+  dry-run default, audit on/off. Saving applies the Caddy root and service
+  roots immediately (no restart), then refreshes.
 
 ## Help on screen
 
@@ -42,8 +46,8 @@ model, and where config/audit/cache live.
 | `g` | git check (`doctor --check-git`, network, 10s) |
 | `a` | network (add-network, preview first) |
 | `m` | volume → folder (migrate-vol) |
-| `e` | backup (export) |
-| `i` | import / restore a bundle (picker opens immediately) |
+| `e` | export |
+| `i` | import a bundle (picker opens immediately) |
 | `f` | repair (fix --fix-all, preview first) |
 | `s` | settings |
 | `p` / `u` / `o` | problems / running / stopped filter |
@@ -59,7 +63,7 @@ model, and where config/audit/cache live.
 | `q` | quit |
 
 The footer uses plain labels (Health check, Git check, Network, Volume→folder,
-Backup, Restore, Repair) so the actions are guessable before reading the help.
+Export, Import, Repair) so the actions are guessable before reading the help.
 Keys that type a letter do not fire while a filter/input/select is focused.
 
 ## Closing dialogs (no keyboard traps)
@@ -90,8 +94,18 @@ Keys that type a letter do not fire while a filter/input/select is focused.
 
 ## Missing / broken states
 
-- Textual missing or unsupported: install/upgrade card, exit 2.
-- Docker daemon/CLI/plugin missing: full problem card, Retry, no fake empty UI.
+- Textual missing or unsupported: install/upgrade card, then an install prompt
+  when interactive; no silent exit on a TTY.
+- Docker daemon/CLI/plugin missing: full problem card and a **Recovery dialog**
+  with Retry / Open Settings / Quit, never a fake empty UI.
+- No apps found: asks you to locate the folder, open Settings, retry, or
+  continue; the same prompt is not repeated on every refresh.
+- Caddyfile not found: asks you to locate it (or open Settings/continue) once;
+  locating it applies immediately (no restart) and is saved to config.
+- An app whose compose file/root inventory marked `NO_COMPOSE`: asks you to
+  locate the folder, open Settings, or continue when it is selected.
+- Docker socket, `/etc/localtime`, read-only and single-file config binds are
+  never called broken or moved by export/import; see the Import section.
 - A refresh failure after a good load keeps the last inventory and marks it
   `STALE <time>`; it does not blank the screen.
 - No apps: roots scanned, Settings/Search actions.
@@ -129,10 +143,24 @@ per CLI/TUI action, 5 × 1 MiB rotation. Disable with `--no-audit` or
 
 - `i` opens the import picker immediately; the folder scan runs in a worker and
   fills the list when ready (it can never freeze the UI).
+- The bundle manifest is read in a worker too. The summary line shows
+  "Reading the bundle manifest…" first, then fills in app/containers/verify;
+  a multi-GB bundle no longer blocks the dialog for ~15s. New exports put the
+  manifest first in the archive, so the read stops after the first member.
 - Volume sizes are **not** computed during a refresh. Rows show `?` first and a
   background worker fills the sizes in afterwards (the tab updates itself).
-- Only the visible detail tab is re-rendered when you move the app cursor; a
-  full refresh renders everything once. Filter typing is debounced.
+- Snapshot lookups (issue-by-app, err/warn counts, volumes-by-app, domains,
+  search text) are built once per refresh. The app table is updated by row
+  diff, so a refresh with no changes does no table work; the selected detail
+  is cached per (snapshot, app, tab) and hidden tabs render lazily. Moving the
+  cursor on Networks no longer rebuilds the same global view.
+- The measured hot path on 800 apps x 40k issues went from ~3.2s for
+  `_populate_apps` to ~2ms when nothing changed (~3ms for a filter), and a
+  no-change refresh from ~2.7s to ~20ms. Navigation is effectively instant.
+- Per-app git facts are read in parallel; log writes are batched (one widget
+  write per card) and history is trimmed in batches.
+- Only the visible detail tab is re-rendered when you move the app cursor or
+  refresh; hidden tabs render when first opened. Filter typing is debounced.
 - The core caches normalized `docker compose config` output (memory +
   `~/.cache/deploy-tools/compose/`, keyed on the compose file, `.env`,
   referenced `env_file` files, the `${VAR}` environment and the compose plugin
@@ -142,12 +170,39 @@ per CLI/TUI action, 5 × 1 MiB rotation. Disable with `--no-audit` or
   `docker volume inspect` + `du` per volume.
 - The log line shows the refresh duration.
 
-## Import (restore) picker
+## Recovery prompts
+
+When something cannot be found, the TUI does not silently quit and does not
+label it "BROKEN". It opens a scrollable dialog with the problem card and
+choices such as **Locate folder**, **Open Settings**, **Retry**,
+**Continue**, or **Quit** (only the relevant choices are shown):
+
+- inventory/Docker failure at startup → Retry / Settings / Quit;
+- no apps found → Locate folder / Settings / Retry / Continue;
+- Caddyfile missing → Locate Caddyfile / Settings / Continue;
+- app marked `NO_COMPOSE` → Locate folder / Settings / Continue.
+
+Locating a service root or Caddy root validates it, adds it to the session,
+saves it to config when possible, and refreshes immediately. Invalid paths
+keep the dialog open and ask again.
+
+## Import picker
 
 `i` lists the bundles found in `/opt/docker/backup`, `~/bundles`, `~/backup`
 and the current folder, newest first, with app/date/size and a manifest
-summary (app, containers, verification). You can also type a path. The CLI
-`import` accepts a file, a folder, or nothing (interactive picker).
+summary (app, containers, verification). The summary is computed off the UI
+thread (the list appears first). You can also type a path. The CLI `import`
+accepts a file, a folder, or nothing (interactive picker).
+
+Data imported from a bundle lands in
+`/opt/dockdata/<app>/<container>/<dir|volume>`; import rewrites the compose
+file (including `./data` / `../data` spellings and named-volume entries) to
+that path. A plan that cannot be rewritten is refused before anything is
+written; re-importing into a non-empty target is refused (never merge).
+Binds that issue detection already treats as config/plumbing (docker socket,
+`/etc/localtime`, other `/etc`/`/run`/`/dev` paths, `.sock`, read-only mounts,
+single-file mounts) are not exported, not rewritten, and are listed in the
+manifest's `skipped` list so you can see what stayed behind.
 
 ## Tests
 
@@ -158,4 +213,6 @@ python3 deploy-tools-tui-check.py
 Headless tests use a fake loader and runner (no Docker, no writes):
 boot/empty/error/stale states, table/filter/detail, every modal argv,
 preview-vs-apply, typed import confirmation, cancellation, tiny terminal,
-screenshot export, and one real `search` subprocess.
+recovery dialogs (missing Docker inventory, no apps, missing Caddyfile, missing
+app files), lazy tab rendering, a 600-app/24k-issue speed guard, screenshot
+export, and one real `search` subprocess.
