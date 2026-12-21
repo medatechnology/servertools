@@ -14,10 +14,8 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import uuid
 
@@ -38,6 +36,15 @@ TMPROOT = os.path.join(HERE, ".test-tmp")
 # tests must not write the real config/audit or read the developer's config
 inv.AUDIT_ENABLED = False
 inv.CONFIG_PATH = os.path.join(TMPROOT, "config.json")
+# Never use the developer's Cloudflare credential or call the public-IP
+# services during the test run; individual tests below opt back in with fakes.
+os.environ.pop("CLOUDFLARE_API_TOKEN", None)
+os.environ.pop("CLOUDFLARE_API_TOKEN_FILE", None)
+inv.CLOUDFLARE_TOKEN_FILE = os.path.join(TMPROOT, "no-cloudflarekey")
+_REAL_DETECT_PUBLIC_IPS = inv.detect_public_ips
+inv.detect_public_ips = lambda ipv4=None, ipv6=None: (
+    inv.normalize_ip(ipv4, 4), inv.normalize_ip(ipv6, 6),
+    ["IP detection disabled in tests"])
 
 
 def mkdtemp() -> str:
@@ -81,6 +88,16 @@ class FakeResp:
         self.stdout = out
         self.stderr = err
         self.args = []
+
+
+def fake_copy_any(src, dst):
+    if os.path.isdir(src):
+        os.makedirs(dst, exist_ok=True)
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    else:
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        shutil.copy2(src, dst)
+    return True
 
 
 def main():
@@ -554,6 +571,10 @@ def main():
     badman = json.loads(json.dumps(man))
     badman["containers"][0]["volumes"][0]["bundle"] = "../../etc"
     check("unsafe bundle path refused", bool(inv.validate_manifest(badman)))
+    check("malformed domains refused",
+          bool(inv.validate_manifest({**man, "domains": "shop.example.com"})))
+    check("malformed source_ips refused",
+          bool(inv.validate_manifest({**man, "source_ips": ["203.0.113.10"]})))
 
     svc, dsts = inv.bundle_targets(man, "shop", "/opt/docker", "/opt/dockdata")
     check("service target", eqp(svc, "/opt/docker/shop"), svc)
@@ -847,6 +868,9 @@ def main():
               compose_text)
         check("data file survived",
               os.path.isfile(os.path.join(expected, "keep.txt")))
+        check("project-internal data is not duplicated in the restored service dir",
+              not os.path.exists(os.path.join(tgt, "docker", "shop", "data")),
+              os.listdir(os.path.join(tgt, "docker", "shop")))
         with contextlib.redirect_stdout(io.StringIO()):
             irc2 = inv.cmd_import(ia, {"caddy_root": None}, [])
         check("re-import refuses to merge", irc2 != 0, irc2)
@@ -1106,18 +1130,12 @@ def main():
     tmp = mkdtemp()
     old_copy = inv.copy_any
     old_mk = inv.tempfile.mkdtemp
+    old_detect = inv.detect_public_ips
     try:
-        def fake_copy_any(src, dst):
-            if os.path.isdir(src):
-                os.makedirs(dst, exist_ok=True)
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-                shutil.copy2(src, dst)
-            return True
-
         inv.copy_any = fake_copy_any
         inv.tempfile.mkdtemp = lambda **kw: mkdtemp()
+        inv.detect_public_ips = lambda ipv4=None, ipv6=None: (
+            "203.0.113.10", "2001:db8::10", [])
         src = os.path.join(tmp, "app")
         os.makedirs(os.path.join(src, ".git", "refs", "heads"))
         with open(os.path.join(src, ".git", "config"), "w") as f:
@@ -1186,6 +1204,10 @@ def main():
                       em.get("layout") == inv.BUNDLE_LAYOUT
                       and em.get("fingerprint") == inv.BUNDLE_FINGERPRINT,
                       (em.get("layout"), em.get("fingerprint")))
+                check("export records the source public IPs",
+                      em.get("source_ips") == {"ipv4": "203.0.113.10",
+                                               "ipv6": "2001:db8::10"},
+                      em.get("source_ips"))
         check("export left the source .git alone",
               os.path.isfile(os.path.join(src, ".git", "config")))
     except Exception as e:  # noqa: BLE001
@@ -1193,6 +1215,7 @@ def main():
     finally:
         inv.copy_any = old_copy
         inv.tempfile.mkdtemp = old_mk
+        inv.detect_public_ips = old_detect
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("import: dry-run and real import (no docker needed)")
@@ -1201,15 +1224,6 @@ def main():
     old_mk = inv.tempfile.mkdtemp
     old_ledger = inv.LEDGER_PATH
     try:
-        def fake_copy_any(src, dst):
-            if os.path.isdir(src):
-                os.makedirs(dst, exist_ok=True)
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-                shutil.copy2(src, dst)
-            return True
-
         inv.copy_any = fake_copy_any
         inv.tempfile.mkdtemp = lambda **kw: mkdtemp()
         inv.LEDGER_PATH = os.path.join(tmp, "ledger.json")
@@ -1459,6 +1473,23 @@ def main():
     check("cli help command", parsed5.cmd == "help")
     parsed6 = pa.parse_args(["doctor", "--explain"])
     check("cli doctor explain", parsed6.explain is True)
+    parsed7 = pa.parse_args(["import", "--no-dns", "--dns-direct",
+                             "--dns-ipv4", "203.0.113.50"])
+    check("cli import DNS flags",
+          parsed7.no_dns is True and parsed7.dns_direct is True
+          and parsed7.dns_ipv4 == "203.0.113.50", vars(parsed7))
+    parsed8 = pa.parse_args(["export", "--no-source-ip",
+                             "--source-ipv4", "203.0.113.10", "shop"])
+    check("cli export source-IP flags",
+          parsed8.no_source_ip is True
+          and parsed8.source_ipv4 == "203.0.113.10", vars(parsed8))
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            pa.parse_args(["import", "--dns-direct", "--dns-target", "x.example.com"])
+        mutually_exclusive = False
+    except SystemExit:
+        mutually_exclusive = True
+    check("cli DNS modes are mutually exclusive", mutually_exclusive)
 
     print("fix: plumbing mounts are never treated as data")
     check("docker.sock not data",
@@ -1608,6 +1639,565 @@ def main():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    print("cloudflare: credentials and public IP detection")
+    check("cf token plain text",
+          inv._cloudflare_token_from_text("abc123") == "abc123")
+    check("cf token env-style line",
+          inv._cloudflare_token_from_text(
+              "export CLOUDFLARE_API_TOKEN='abc'\n") == "abc")
+    check("cf token JSON",
+          inv._cloudflare_token_from_text(
+              '{"CLOUDFLARE_API_TOKEN": "abc"}') == "abc")
+    check("Caddy-style site address reduces to the DNS hostname",
+          inv._dns_hostname("https://App.Example.com:8443/x") == "app.example.com"
+          and inv._dns_hostname("*.example.com") == "*.example.com")
+    check("an IP literal is not accepted as a CNAME target",
+          not inv._is_dns_name("203.0.113.50")
+          and not inv._is_dns_name("2001:db8::1"))
+    tmp = mkdtemp()
+    old_cf_file = inv.CLOUDFLARE_TOKEN_FILE
+    old_fetch = inv._fetch_public_ip
+    try:
+        keyfile = os.path.join(tmp, ".cloudflarekey")
+        with open(keyfile, "w") as f:
+            f.write("flat-token\n")
+        os.chmod(keyfile, 0o600)
+        inv.CLOUDFLARE_TOKEN_FILE = keyfile
+        tok, src, notes = inv.find_cloudflare_token()
+        check("cf token read from ~/.cloudflarekey",
+              tok == "flat-token" and src == keyfile, (tok, src, notes))
+        inv._fetch_public_ip = lambda urls, version, timeout=2.5: (
+            "203.0.113.10" if version == 4 else "2001:db8::10")
+        v4, v6, notes = _REAL_DETECT_PUBLIC_IPS()
+        check("public IP detection v4+v6",
+              (v4, v6) == ("203.0.113.10", "2001:db8::10"), (v4, v6, notes))
+        v4, v6, notes = _REAL_DETECT_PUBLIC_IPS("198.51.100.7", "bogus")
+        check("public IP overrides apply",
+              (v4, v6) == ("198.51.100.7", "2001:db8::10"), (v4, v6, notes))
+        check("bad IP override is noted",
+              any("invalid IPv6" in n for n in notes), notes)
+    finally:
+        inv.CLOUDFLARE_TOKEN_FILE = old_cf_file
+        inv._fetch_public_ip = old_fetch
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("cloudflare: plan by domain, with candidates and missing records")
+
+    def cfrec(rid, typ, name, content, zone, proxied=False):
+        return {"id": rid, "type": typ, "name": name, "content": content,
+                "proxied": proxied, "ttl": 1,
+                "_zone_id": zone["id"], "_zone_name": zone["name"]}
+
+    cz1 = {"id": "z1", "name": "example.com", "status": "active"}
+    cz2 = {"id": "z2", "name": "other.net", "status": "active"}
+    cf_records = [
+        cfrec("r-app", "A", "app.example.com", "198.51.100.10", cz1),
+        cfrec("r-api", "CNAME", "api.example.com", "oldnode.ddns.net", cz1,
+              proxied=True),
+        cfrec("r-v6", "AAAA", "v6.example.com", "2001:db8::10", cz1),
+        cfrec("r-same", "A", "same.example.com", "203.0.113.50", cz1),
+        cfrec("r-tunnel", "CNAME", "tunnel.example.com", "t.cfargotunnel.com",
+              cz1, proxied=True),
+        cfrec("r-new1", "A", "newnode.other.net", "203.0.113.50", cz2),
+        cfrec("r-new2", "A", "server.example.com", "203.0.113.50", cz1),
+        cfrec("r-new3", "CNAME", "node2.other.net", "newnode.other.net", cz2),
+    ]
+    cf_snap = inv.CloudflareDnsSnapshot(zones=[cz1, cz2])
+    for r in cf_records:
+        cf_snap.records_by_name.setdefault(
+            inv._norm_dns_name(r["name"]), []).append(r)
+    old_cf = (inv.find_cloudflare_token, inv.cloudflare_snapshot,
+              inv.detect_public_ips, inv._resolve_host_ips,
+              inv.interactive_choice, inv.confirm, inv.prompt_input)
+    try:
+        inv.find_cloudflare_token = lambda: ("tok", "test-file", [])
+        inv.cloudflare_snapshot = lambda token: cf_snap
+        inv.detect_public_ips = lambda ipv4=None, ipv6=None: (
+            "203.0.113.50", "2001:db8::50", [])
+        inv._resolve_host_ips = lambda host: {
+            "oldnode.ddns.net": {"198.51.100.10"},
+        }.get(host.lower(), set())
+        source = {"ipv4": "198.51.100.10", "ipv6": "2001:db8::10"}
+        domains = ["app.example.com", "api.example.com", "missing.example.com",
+                   "v6.example.com", "same.example.com", "tunnel.example.com",
+                   "outside.test"]
+        plan = inv.plan_cloudflare_dns(domains, source,
+                                       inv.argparse.Namespace(), interactive=False)
+        by_name = {c["name"]: c for c in plan.changes}
+        check("A record is updated in place",
+              by_name.get("app.example.com", {}).get("mode") == "direct"
+              and by_name["app.example.com"].get("families") == ["A"],
+              by_name.get("app.example.com"))
+        check("CNAME uses a hostname resolving to the new server",
+              by_name.get("api.example.com", {}).get("mode") == "cname"
+              and by_name["api.example.com"].get("target") == "server.example.com",
+              by_name.get("api.example.com"))
+        check("missing record is created with A+AAAA",
+              by_name.get("missing.example.com", {}).get("mode") == "direct"
+              and by_name["missing.example.com"].get("families") == ["A", "AAAA"],
+              by_name.get("missing.example.com"))
+        check("AAAA-only domain stays AAAA-only",
+              by_name.get("v6.example.com", {}).get("families") == ["AAAA"],
+              by_name.get("v6.example.com"))
+        check("AAAA-only domain switches to A if the new server is IPv4-only",
+              inv._direct_families(
+                  {"web": [cfrec("r-a", "AAAA", "v4.example.com",
+                                 "2001:db8::1", cz1)],
+                   "missing": False},
+                  {"ipv4": "203.0.113.50", "ipv6": None}) == ["A"])
+        check("domain already at the new IP is a change (no-op at apply)",
+              by_name.get("same.example.com", {}).get("mode") == "direct",
+              by_name.get("same.example.com"))
+        check("tunnel CNAME is left alone",
+              any("Tunnel CNAME" in s for s in plan.skipped), plan.skipped)
+        check("domain outside the token's zones is skipped",
+              any("outside.test" in s for s in plan.skipped), plan.skipped)
+        inv.find_cloudflare_token = lambda: (None, "", [])
+        plan_none = inv.plan_cloudflare_dns(
+            ["app.example.com"], source, inv.argparse.Namespace(),
+            interactive=False)
+        check("no token leaves DNS unchanged",
+              not plan_none.changes and bool(plan_none.errors),
+              (plan_none.changes, plan_none.errors))
+        inv.find_cloudflare_token = lambda: ("tok", "test-file", [])
+        plan_target = inv.plan_cloudflare_dns(
+            ["app.example.com", "api.example.com"], source,
+            inv.argparse.Namespace(dns_target="newnode.other.net"),
+            interactive=False)
+        svc = [c for c in plan_target.changes if c.get("kind") == "service"]
+        check("--dns-target CNAMEs every service domain",
+              len(svc) == 2 and all(c.get("mode") == "cname"
+                                    and c.get("target") == "newnode.other.net"
+                                    for c in svc), plan_target.changes)
+        plan_fresh = inv.plan_cloudflare_dns(
+            ["app.example.com", "api.example.com"], source,
+            inv.argparse.Namespace(dns_create_target="fresh.example.com"),
+            interactive=False)
+        check("--dns-create-target creates the helper first",
+              plan_fresh.changes and plan_fresh.changes[0].get("kind") == "helper"
+              and plan_fresh.changes[0].get("name") == "fresh.example.com",
+              plan_fresh.changes[:2])
+        check("service changes depend on the created helper",
+              all(c.get("helper_name") == "fresh.example.com"
+                  for c in plan_fresh.changes if c.get("kind") == "service"),
+              plan_fresh.changes)
+        plan_off = inv.plan_cloudflare_dns(
+            ["app.example.com"], source, inv.argparse.Namespace(no_dns=True),
+            interactive=False)
+        check("--no-dns skips everything",
+              not plan_off.changes and plan_off.skipped, plan_off.skipped)
+    finally:
+        (inv.find_cloudflare_token, inv.cloudflare_snapshot,
+         inv.detect_public_ips, inv._resolve_host_ips,
+         inv.interactive_choice, inv.confirm, inv.prompt_input) = old_cf
+
+    print("cloudflare: interactive questions all happen during planning")
+    old_interactive = (inv.find_cloudflare_token, inv.cloudflare_snapshot,
+                       inv.detect_public_ips, inv._resolve_host_ips,
+                       inv.interactive_choice, inv.confirm, inv.prompt_input)
+    try:
+        inv.find_cloudflare_token = lambda: ("tok", "test-file", [])
+        inv.cloudflare_snapshot = lambda token: cf_snap
+        inv.detect_public_ips = lambda ipv4=None, ipv6=None: (
+            "203.0.113.50", "2001:db8::50", [])
+        inv._resolve_host_ips = lambda host: {
+            "oldnode.ddns.net": {"198.51.100.10"},
+        }.get(host.lower(), set())
+        choices = iter(["cname:server.example.com",
+                        "cname:newnode.other.net", "direct", "direct"])
+        asked = []
+        confirmed = []
+
+        def fake_choice(title, explain, options, default_key=None, notes=()):
+            choice = next(choices)
+            asked.append((title, choice, default_key,
+                          [o[0] for o in options]))
+            return choice
+
+        def fake_confirm(prompt, default=False, yes=False):
+            confirmed.append(prompt)
+            return True
+
+        inv.interactive_choice = fake_choice
+        inv.confirm = fake_confirm
+        inv.prompt_input = lambda prompt="": ""
+        source = {"ipv4": "198.51.100.10", "ipv6": "2001:db8::10"}
+        plan = inv.plan_cloudflare_dns(
+            ["app.example.com", "api.example.com", "missing.example.com",
+             "same.example.com"], source, inv.argparse.Namespace(),
+            interactive=True)
+        by_name = {c["name"]: c for c in plan.changes}
+        check("interactive CNAME choice is used for an A record",
+              by_name.get("app.example.com", {}).get("mode") == "cname"
+              and by_name["app.example.com"].get("target") == "server.example.com",
+              by_name.get("app.example.com"))
+        check("interactive CNAME choice is used for a CNAME record",
+              by_name.get("api.example.com", {}).get("target")
+              == "newnode.other.net", by_name.get("api.example.com"))
+        check("interactive missing-record choice creates a direct record",
+              by_name.get("missing.example.com", {}).get("mode") == "direct",
+              by_name.get("missing.example.com"))
+        check("interactive mismatch was confirmed before planning DNS",
+              any("same.example.com" in p for p in confirmed), confirmed)
+        check("interactive missing record was confirmed first",
+              any("missing.example.com" in p for p in confirmed), confirmed)
+        check("interactive options include candidates and create-target",
+              any("cname:server.example.com" in a[3]
+                  and "create-target" in a[3] for a in asked), asked)
+        check("interactive CNAME default prefers a candidate",
+              any(a[0] == "DNS for api.example.com"
+                  and a[2] == "cname:server.example.com" for a in asked), asked)
+        inv.interactive_choice = lambda *a, **k: "cname"
+        prompted = iter(["fresh.example.com", "newnode.other.net"])
+        inv.prompt_input = lambda prompt="": next(prompted)
+        new_name, helper = inv._ask_new_hostname(
+            "app.example.com", {"203.0.113.50", "2001:db8::50"}, cf_snap,
+            {"app.example.com"}, {}, {})
+        check("a new server hostname can itself be a CNAME",
+              new_name == "fresh.example.com" and helper is not None
+              and helper.get("mode") == "cname"
+              and helper.get("target") == "newnode.other.net",
+              (new_name, helper))
+    finally:
+        (inv.find_cloudflare_token, inv.cloudflare_snapshot,
+         inv.detect_public_ips, inv._resolve_host_ips,
+         inv.interactive_choice, inv.confirm, inv.prompt_input) = old_interactive
+
+    print("cloudflare: type changes use delete-then-create; failures roll back")
+
+    def cf_change(typ, content, proxied=False):
+        return {"id": "rec-" + typ, "type": typ, "name": "app.example.com",
+                "content": content, "proxied": proxied, "ttl": 1}
+
+    ops = inv._cf_change_ops(
+        [cf_change("CNAME", "old.example.net", True)],
+        {"name": "app.example.com", "mode": "direct",
+         "families": ["A", "AAAA"],
+         "ips": {"A": "203.0.113.50", "AAAA": "2001:db8::50"}})
+    check("CNAME->A/AAAA deletes the conflict first",
+          ops and ops[0][0] == "delete" and ops[0][1]["type"] == "CNAME", ops)
+    check("CNAME->A/AAAA creates both record types",
+          [o[1]["type"] for o in ops if o[0] == "create"] == ["A", "AAAA"], ops)
+    check("type switch keeps the proxied setting",
+          all(o[1].get("proxied") for o in ops if o[0] == "create"), ops)
+    ops = inv._cf_change_ops(
+        [cf_change("AAAA", "2001:db8::10", proxied=True)],
+        {"name": "app.example.com", "mode": "direct",
+         "families": ["A"], "ips": {"A": "203.0.113.50", "AAAA": None}})
+    check("family switch keeps the proxy setting",
+          ops and ops[0][0] == "delete"
+          and any(o[0] == "create" and o[1]["type"] == "A"
+                  and o[1].get("proxied") for o in ops), ops)
+    ops = inv._cf_change_ops(
+        [cf_change("A", "198.51.100.10")],
+        {"name": "app.example.com", "mode": "cname",
+         "target": "node2.example.com"})
+    check("A->CNAME deletes A before creating the CNAME",
+          ops and ops[0][0] == "delete" and ops[0][1]["type"] == "A"
+          and any(o[0] == "create" and o[1]["type"] == "CNAME" for o in ops), ops)
+    ops = inv._cf_change_ops(
+        [cf_change("CNAME", "old.example.net")],
+        {"name": "app.example.com", "mode": "cname",
+         "target": "node2.example.com"})
+    check("CNAME retarget is a single PATCH",
+          len(ops) == 1 and ops[0][0] == "patch"
+          and ops[0][2] == {"content": "node2.example.com"}, ops)
+    try:
+        inv._cf_change_ops(
+            [cf_change("A", "198.51.100.10"), cf_change("TXT", "x")],
+            {"name": "app.example.com", "mode": "cname",
+             "target": "node2.example.com"})
+        cf_conflict = False
+    except inv.CloudflareError:
+        cf_conflict = True
+    check("CNAME is refused when other record types exist", cf_conflict)
+
+    state = {"1": {"id": "1", "type": "CNAME",
+                   "name": "app.example.com", "content": "old.example.net",
+                   "proxied": True, "ttl": 1}}
+    fail_once = {"v": True}
+
+    def cf_api_fake(method, path, token, payload=None, query=None):
+        parts = [p for p in path.split("/") if p]
+        if method == "DELETE":
+            state.pop(parts[-1], None)
+            return {"success": True}
+        if method == "PATCH":
+            rec = state[parts[-1]]
+            rec.update(payload or {})
+            return {"success": True, "result": rec}
+        if method == "POST":
+            if (payload or {}).get("type") == "AAAA" and fail_once["v"]:
+                fail_once["v"] = False
+                raise inv.CloudflareError("boom")
+            rid = "new-" + str(100 + len(state))
+            rec = dict(payload or {})
+            rec["id"] = rid
+            state[rid] = rec
+            return {"success": True, "result": rec}
+        raise AssertionError(method)
+
+    old_api = inv.cf_api
+    old_paged = inv.cf_paged
+    try:
+        inv.cf_api = cf_api_fake
+        ops = inv._cf_change_ops(
+            list(state.values()),
+            {"name": "app.example.com", "mode": "direct",
+             "families": ["A", "AAAA"],
+             "ips": {"A": "203.0.113.50", "AAAA": "2001:db8::50"}})
+        try:
+            inv._cf_execute_ops("tok", "z1", ops)
+            rollback_err = ""
+        except inv.CloudflareError as e:
+            rollback_err = str(e)
+        check("a failed change is rolled back", "rolled back" in rollback_err,
+              rollback_err)
+        check("rollback restores the original CNAME",
+              any(r.get("type") == "CNAME"
+                  and r.get("content") == "old.example.net"
+                  for r in state.values()), state)
+
+        state.clear()
+        state["a"] = {"id": "a", "type": "A", "name": "app.example.com",
+                      "content": "198.51.100.10", "proxied": True, "ttl": 1}
+        inv.cf_paged = lambda path, token, query=None, per_page=100, max_pages=500: [
+            r for r in state.values()
+            if r.get("name") == (query or {}).get("name")]
+        detail = inv._cf_apply_change(
+            "tok", {"name": "app.example.com", "zone_id": "z1",
+                    "mode": "direct", "families": ["A"],
+                    "ips": {"A": "203.0.113.50", "AAAA": None}})
+        check("apply PATCHes the A record",
+              any(r.get("content") == "203.0.113.50" for r in state.values()),
+              state)
+        check("apply preserves proxy on PATCH",
+              any(r.get("proxied") for r in state.values()), state)
+        check("apply reports the update", "update A" in detail, detail)
+    finally:
+        inv.cf_api = old_api
+        inv.cf_paged = old_paged
+
+    print("cloudflare: import applies the plan after the files are placed")
+    tmp = mkdtemp()
+    old_copy = inv.copy_any
+    old_mk = inv.tempfile.mkdtemp
+    old_ledger = inv.LEDGER_PATH
+    old_cf_plan = (inv.find_cloudflare_token, inv.cloudflare_snapshot,
+                   inv.detect_public_ips, inv.cf_api, inv.cf_paged)
+    import_snap = inv.CloudflareDnsSnapshot(zones=[cz1])
+    for r in [cfrec("r-shop", "A", "shop.example.com", "198.51.100.10",
+                    cz1, proxied=True)]:
+        import_snap.records_by_name.setdefault(
+            inv._norm_dns_name(r["name"]), []).append(r)
+    import_state = {"a": {"id": "a", "type": "A", "name": "shop.example.com",
+                          "content": "198.51.100.10", "proxied": True, "ttl": 1}}
+    try:
+        def fake_api_2(method, path, token, payload=None, query=None):
+            parts = [p for p in path.split("/") if p]
+            if method == "DELETE":
+                import_state.pop(parts[-1], None)
+                return {"success": True}
+            if method == "PATCH":
+                rec = import_state[parts[-1]]
+                rec.update(payload or {})
+                return {"success": True, "result": rec}
+            if method == "POST":
+                rec = dict(payload or {})
+                rec["id"] = "new-" + str(100 + len(import_state))
+                import_state[rec["id"]] = rec
+                return {"success": True, "result": rec}
+            raise AssertionError(method)
+
+        def fake_paged_2(path, token, query=None, per_page=100, max_pages=500):
+            name = (query or {}).get("name")
+            return [r for r in import_state.values() if r.get("name") == name]
+
+        inv.copy_any = fake_copy_any
+        inv.tempfile.mkdtemp = lambda **kw: mkdtemp()
+        inv.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+        inv.find_cloudflare_token = lambda: ("tok", "test-file", [])
+        inv.cloudflare_snapshot = lambda token: import_snap
+        inv.detect_public_ips = lambda ipv4=None, ipv6=None: (
+            "203.0.113.50", None, [])
+        inv.cf_api = fake_api_2
+        inv.cf_paged = fake_paged_2
+
+        stage = os.path.join(tmp, "stage")
+        os.makedirs(os.path.join(stage, "service"))
+        os.makedirs(os.path.join(stage, "data", "public"))
+        os.makedirs(os.path.join(stage, "caddy"))
+        with open(os.path.join(stage, "service", "compose.yml"), "w") as f:
+            f.write("services:\n  fe:\n    image: nginx:1.27\n"
+                    "    volumes:\n      - /old/shop/public:/srv\n")
+        with open(os.path.join(stage, "data", "public", "index.html"), "w") as f:
+            f.write("hi\n")
+        with open(os.path.join(stage, "caddy", "shop.caddy"), "w") as f:
+            f.write("shop.example.com {\n  reverse_proxy fe:80\n}\n")
+        man = {
+            "format": inv.BUNDLE_FORMAT, "version": 1, "app": "shop",
+            "service_root": "/old/shop", "compose_file": "compose.yml",
+            "domains": ["shop.example.com"],
+            "source_ips": {"ipv4": "198.51.100.10", "ipv6": None},
+            "verify": "none", "env_included": True,
+            "containers": [{
+                "name": "shop_fe_prod", "service": "fe",
+                "binds": [{"orig": "/old/shop/public", "target": "/srv",
+                           "bundle": "data/public"}],
+                "volumes": []}],
+            "caddy": [{"orig": "/old/caddy/shop.caddy",
+                       "bundle": "caddy/shop.caddy", "inline": False}],
+        }
+        with open(os.path.join(stage, inv.BUNDLE_MANIFEST), "w") as f:
+            f.write(json.dumps(man))
+        bundle = os.path.join(tmp, "b.tar.gz")
+        with tarfile.open(bundle, "w:gz") as t:
+            t.add(stage, arcname=".")
+
+        caddy_root = os.path.join(tmp, "caddy-root")
+        os.makedirs(os.path.join(caddy_root, "sites-enabled"))
+        with open(os.path.join(caddy_root, "Caddyfile"), "w") as f:
+            f.write("import sites-enabled/*\n")
+        service_root = os.path.join(tmp, "opt-docker")
+        data_root = os.path.join(tmp, "opt-data")
+        os.makedirs(service_root)
+        os.makedirs(data_root)
+        args = inv.argparse.Namespace(
+            bundle=bundle, rename=None, service_root=service_root,
+            data_root=data_root, start=False, dry_run=True, yes=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = inv.cmd_import(args, {"caddy_root": caddy_root,
+                                       "caddyfile": os.path.join(caddy_root, "Caddyfile")},
+                                [])
+        check("import dry-run with DNS rc", rc == 0, rc)
+        check("import dry-run shows the DNS plan",
+              "Cloudflare DNS" in out.getvalue()
+              and "shop.example.com" in out.getvalue(), out.getvalue())
+        check("import dry-run does not change DNS",
+              import_state["a"]["content"] == "198.51.100.10", import_state)
+
+        args.dry_run = False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = inv.cmd_import(args, {"caddy_root": caddy_root,
+                                       "caddyfile": os.path.join(caddy_root, "Caddyfile")},
+                                [])
+        check("import with DNS rc", rc == 0, rc)
+        check("import changed the A record",
+              import_state["a"]["content"] == "203.0.113.50", import_state)
+        check("import kept proxy on the changed record",
+              import_state["a"]["proxied"] is True, import_state)
+        check("import reports the DNS update",
+              "DNS:" in out.getvalue() and "shop.example.com" in out.getvalue(),
+              out.getvalue()[-1000:])
+
+        # One confirmation covers the file import, path rewrites and DNS;
+        # nothing asks again once the import has started.
+        caddy_root2 = os.path.join(tmp, "caddy-root2")
+        os.makedirs(os.path.join(caddy_root2, "sites-enabled"))
+        with open(os.path.join(caddy_root2, "Caddyfile"), "w") as f:
+            f.write("import sites-enabled/*\n")
+        service_root2 = os.path.join(tmp, "opt-docker-2")
+        data_root2 = os.path.join(tmp, "opt-data-2")
+        os.makedirs(service_root2)
+        os.makedirs(data_root2)
+        args2 = inv.argparse.Namespace(
+            bundle=bundle, rename=None, service_root=service_root2,
+            data_root=data_root2, start=False, dry_run=False, yes=False)
+        asked = []
+
+        def confirm_once(prompt, default=False, yes=False):
+            if yes:
+                return True
+            asked.append(prompt)
+            return True
+
+        old_confirm = inv.confirm
+        inv.confirm = confirm_once
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = inv.cmd_import(
+                    args2, {"caddy_root": caddy_root2,
+                            "caddyfile": os.path.join(caddy_root2, "Caddyfile")},
+                    [])
+        finally:
+            inv.confirm = old_confirm
+        check("interactive import succeeds with one confirmation", rc == 0, rc)
+        check("import asks only once (no mid-run path/DNS prompts)",
+              len(asked) == 1, asked)
+    except Exception as e:  # noqa: BLE001
+        check("import with DNS", False, repr(e))
+    finally:
+        inv.copy_any = old_copy
+        inv.tempfile.mkdtemp = old_mk
+        inv.LEDGER_PATH = old_ledger
+        (inv.find_cloudflare_token, inv.cloudflare_snapshot,
+         inv.detect_public_ips, inv.cf_api, inv.cf_paged) = old_cf_plan
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("speed: docker health skips the endpoint lookup and caches compose version")
+    old_which = inv.shutil.which
+    old_run = inv.run
+    old_endpoint = inv._docker_endpoint
+    old_health_cache = (inv._DOCKER_COMPOSE_VERSION_CACHE,
+                        inv._DOCKER_COMPOSE_VERSION_AT)
+    health_calls = []
+
+    def fake_health_run(cmd, *a, **kw):
+        health_calls.append(list(cmd))
+        if cmd[:2] == ["docker", "info"]:
+            return FakeResp(0, "24.0.7\n")
+        if cmd[:3] == ["docker", "compose", "version"]:
+            return FakeResp(0, "2.24.5\n")
+        return FakeResp(1, "", "unexpected command")
+
+    try:
+        inv.shutil.which = lambda name: "/usr/bin/" + name
+        inv.run = fake_health_run
+        inv._docker_endpoint = lambda: "must-not-be-called"
+        inv._DOCKER_COMPOSE_VERSION_CACHE = None
+        inv._DOCKER_COMPOSE_VERSION_AT = 0.0
+        h1 = inv.docker_health()
+        check("healthy docker health check",
+              h1.get("ok") and h1.get("compose") == "2.24.5", h1)
+        check("healthy check skips docker context lookup",
+              h1.get("endpoint") == "", h1)
+        check("compose version is checked once",
+              sum(1 for c in health_calls
+                  if c[:3] == ["docker", "compose", "version"]) == 1,
+              health_calls)
+        h2 = inv.docker_health()
+        check("compose version is cached for the next refresh",
+              h2.get("ok")
+              and sum(1 for c in health_calls
+                      if c[:3] == ["docker", "compose", "version"]) == 1,
+              health_calls)
+
+        def failing_health_run(cmd, *a, **kw):
+            health_calls.append(list(cmd))
+            if cmd[:2] == ["docker", "info"]:
+                return FakeResp(1, "", "Cannot connect to the Docker daemon")
+            return FakeResp(0, "2.24.5\n")
+
+        inv.run = failing_health_run
+        inv._docker_endpoint = lambda: "unix:///var/run/docker.sock"
+        inv._DOCKER_COMPOSE_VERSION_CACHE = None
+        inv._DOCKER_COMPOSE_VERSION_AT = 0.0
+        h3 = inv.docker_health()
+        check("unhealthy check names the endpoint lazily",
+              not h3.get("ok") and h3.get("problem")
+              and any("unix:///var/run/docker.sock" in str(v)
+                      for _k, v in h3["problem"].fields),
+              h3.get("problem"))
+    finally:
+        inv.shutil.which = old_which
+        inv.run = old_run
+        inv._docker_endpoint = old_endpoint
+        (inv._DOCKER_COMPOSE_VERSION_CACHE,
+         inv._DOCKER_COMPOSE_VERSION_AT) = old_health_cache
+
     print("speed: compose config is cached and only runs once")
     tmp = mkdtemp()
     old_speed = (inv.compose, inv.COMPOSE_CACHE_DIR, inv.COMPOSE_CACHE_ENABLED,
@@ -1674,5 +2264,3 @@ if __name__ == "__main__":
     finally:
         shutil.rmtree(TMPROOT, ignore_errors=True)
     sys.exit(rc)
-
-

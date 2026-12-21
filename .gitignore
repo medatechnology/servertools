@@ -8,6 +8,8 @@ venv/
 .env
 .env.*
 !.env.example
+.cloudflarekey
+.cloudflarekey.*
 *.pem
 *.key
 *.p12

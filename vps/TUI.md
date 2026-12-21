@@ -141,6 +141,17 @@ per CLI/TUI action, 5 × 1 MiB rotation. Disable with `--no-audit` or
 
 ## Speed
 
+- Startup is cache-first: the last successful inventory is written to
+  `~/.cache/deploy-tools/tui-snapshot.json` (0600, git URLs redacted, disabled
+  by `INVENTORY_NO_CACHE=1`) and read in a worker while a fresh scan runs. The
+  table and status show the cached snapshot immediately with a `CACHED …`
+  banner, then update in place when the refresh finishes. The cache is scoped
+  to the config/roots so changing those never mixes inventories.
+- The core inventory runs its independent reads concurrently (containers,
+  compose projects, networks, compose-file discovery, Caddy search) instead of
+  one after another. The Docker context/endpoint is looked up only when
+  `docker info` fails, and the compose-plugin version is cached for 60s, so a
+  healthy refresh costs fewer subprocesses.
 - `i` opens the import picker immediately; the folder scan runs in a worker and
   fills the list when ready (it can never freeze the UI).
 - The bundle manifest is read in a worker too. The summary line shows
@@ -193,6 +204,14 @@ and the current folder, newest first, with app/date/size and a manifest
 summary (app, containers, verification). The summary is computed off the UI
 thread (the list appears first). You can also type a path. The CLI `import`
 accepts a file, a folder, or nothing (interactive picker).
+
+The same dialog has an **update Cloudflare DNS** checkbox (on by default).
+With it on, the CLI import preview shows the DNS plan in the log and Apply
+re-points the bundle's domains at this host when a token is available
+(`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_TOKEN_FILE`, or a `chmod 600`
+`~/.cloudflarekey`). Unticking it passes `--no-dns`. The TUI uses the
+automatic DNS choices (`--yes`); the CLI without `--yes` asks the DNS
+questions before the import starts.
 
 Data imported from a bundle lands in
 `/opt/dockdata/<app>/<container>/<dir|volume>`; import rewrites the compose

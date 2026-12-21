@@ -11,6 +11,7 @@ Run:      python3 deploy-tools-tui.py
 """
 import argparse
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -19,7 +20,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -122,7 +123,6 @@ try:
         TabbedContent,
         TabPane,
     )
-    from textual.widgets.data_table import RowKey
 except ImportError:
     print(TEXTUAL_HELP, file=sys.stderr)
     _offer_install(["-r", os.path.join(HERE, "requirements-tui.txt")],
@@ -279,6 +279,147 @@ class Snapshot:
         self.search_blob = blobs
 
 
+SNAPSHOT_CACHE_VERSION = 1
+SNAPSHOT_CACHE_NAME = "tui-snapshot.json"
+SNAPSHOT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _cache_git(git: Any) -> Any:
+    """Keep the cache free of credentials embedded in git remote URLs."""
+    if not isinstance(git, dict):
+        return git
+    out = dict(git)
+    if out.get("remote"):
+        out["remote"] = core.display_url(str(out["remote"]))
+    remotes = out.get("remotes")
+    if isinstance(remotes, dict):
+        out["remotes"] = {k: core.display_url(str(v))
+                          for k, v in remotes.items()}
+    return out
+
+
+def _snapshot_cache_payload(snapshot: Snapshot, scope: Dict[str, Any]
+                            ) -> Dict[str, Any]:
+    apps = []
+    for app in snapshot.apps:
+        data = asdict(app)
+        if data.get("git"):
+            data["git"] = _cache_git(data["git"])
+        apps.append(data)
+    ctx = snapshot.ctx
+    network_infos = []
+    for net in ctx.get("network_infos") or []:
+        if hasattr(net, "__dataclass_fields__"):
+            network_infos.append(asdict(net))
+        elif isinstance(net, dict):
+            network_infos.append(dict(net))
+    return {
+        "version": SNAPSHOT_CACHE_VERSION,
+        "scope": scope,
+        "saved_at": time.time(),
+        "loaded_at": snapshot.loaded_at,
+        "apps": apps,
+        "issues": [asdict(issue) for issue in snapshot.issues],
+        "volumes": snapshot.volumes,
+        "ctx": {
+            "services_roots": list(ctx.get("services_roots") or []),
+            "compose_files": list(ctx.get("compose_files") or []),
+            "caddy_root": ctx.get("caddy_root"),
+            "caddyfile": ctx.get("caddyfile"),
+            "caddy_searched": list(ctx.get("caddy_searched") or []),
+            "caddy_container": ctx.get("caddy_container"),
+            "caddy_state": ctx.get("caddy_state"),
+            "caddy_mounts": list(ctx.get("caddy_mounts") or []),
+            "caddy_nets": list(ctx.get("caddy_nets") or []),
+            "docker_nets": list(ctx.get("docker_nets") or []),
+            "daemon_log": ctx.get("daemon_log") or {},
+            "docker_health": ctx.get("docker_health") or {},
+            "network_infos": network_infos,
+        },
+    }
+
+
+def _snapshot_from_cache(raw: Any) -> Optional[Snapshot]:
+    if not isinstance(raw, dict):
+        return None
+    app_fields = {f.name for f in fields(core.AppInfo)}
+    ctr_fields = {f.name for f in fields(core.ContainerInfo)}
+    issue_fields = {f.name for f in fields(core.Issue)}
+    apps = []
+    for app_raw in raw.get("apps") or []:
+        if not isinstance(app_raw, dict):
+            continue
+        data = {k: v for k, v in app_raw.items() if k in app_fields}
+        containers = []
+        for ctr_raw in data.get("containers") or []:
+            if not isinstance(ctr_raw, dict):
+                continue
+            ctr = {k: v for k, v in ctr_raw.items() if k in ctr_fields}
+            for key in ("bind_mounts", "named_volumes"):
+                ctr[key] = [tuple(x) for x in ctr.get(key) or []]
+            containers.append(core.ContainerInfo(**ctr))
+        data["containers"] = containers
+        apps.append(core.AppInfo(**data))
+    issues = []
+    for issue_raw in raw.get("issues") or []:
+        if isinstance(issue_raw, dict):
+            issues.append(core.Issue(**{k: v for k, v in issue_raw.items()
+                                        if k in issue_fields}))
+    ctx = dict(raw.get("ctx") or {})
+    ctx["network_infos"] = [
+        core.NetworkInfo(**n) for n in ctx.get("network_infos") or []
+        if isinstance(n, dict)]
+    return Snapshot(apps=apps, issues=issues,
+                    volumes=list(raw.get("volumes") or []), ctx=ctx,
+                    loaded_at=float(raw.get("loaded_at") or 0.0))
+
+
+def read_snapshot_cache(path: str, scope: Dict[str, Any]) -> Optional[Snapshot]:
+    try:
+        if os.path.getsize(path) > SNAPSHOT_CACHE_MAX_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != SNAPSHOT_CACHE_VERSION:
+        return None
+    if data.get("scope") != scope:
+        return None
+    try:
+        return _snapshot_from_cache(data)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def write_snapshot_cache(path: str, snapshot: Snapshot,
+                         scope: Dict[str, Any]) -> bool:
+    tmp = ""
+    try:
+        payload = _snapshot_cache_payload(snapshot, scope)
+        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        if len(text.encode("utf-8")) > SNAPSHOT_CACHE_MAX_BYTES:
+            return False
+        folder = os.path.dirname(path) or "."
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
 @dataclass
 class CliResult:
     argv: List[str]
@@ -403,12 +544,14 @@ def build_export_cmd(app: str, out_dir: str, verify: str, stop: bool,
 
 
 def build_import_cmd(bundle: str, rename: Optional[str], start: bool,
-                     apply: bool) -> List[str]:
+                     apply: bool, dns: bool = True) -> List[str]:
     argv = ["import", bundle]
     if rename:
         argv += ["--rename", rename]
     if start:
         argv.append("--start")
+    if not dns:
+        argv.append("--no-dns")
     argv.append(_apply_flag(apply))
     return argv
 
@@ -586,6 +729,16 @@ class FocusModal(ModalScreen):
         except Exception:  # noqa: BLE001
             pass
 
+    def action_cancel(self) -> None:
+        """Default: close a modal that does not carry a result."""
+        self.dismiss(None)
+
+    def _cancel_clicked(self, event: Button.Pressed) -> bool:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return True
+        return False
+
 
 class ConfirmScreen(FocusModal):
     """One explicit default; Enter never applies a dangerous action."""
@@ -760,8 +913,7 @@ class AddNetworkScreen(FocusModal):
             net.disabled = (event.value != "reuse")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         mode = self.query_one("#mode", Select).value
         network = self.query_one("#network", Select).value
@@ -775,8 +927,6 @@ class AddNetworkScreen(FocusModal):
             "apply": event.button.id == "apply",
         })
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class MigrateScreen(FocusModal):
@@ -811,8 +961,7 @@ class MigrateScreen(FocusModal):
                 yield Button("Cancel", id="cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         value = self.query_one("#volume", Select).value
         if not isinstance(value, str) or "|" not in value:
@@ -827,8 +976,6 @@ class MigrateScreen(FocusModal):
             "apply": event.button.id == "apply",
         })
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class ExportScreen(FocusModal):
@@ -863,8 +1010,7 @@ class ExportScreen(FocusModal):
                 yield Button("Cancel", id="cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         out = self.query_one("#out", Input).value.strip()
         if not out:
@@ -879,8 +1025,6 @@ class ExportScreen(FocusModal):
             "apply": event.button.id == "apply",
         })
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class ImportScreen(FocusModal):
@@ -951,6 +1095,8 @@ class ImportScreen(FocusModal):
                         id="rename")
             yield Checkbox("start with docker compose up -d after import",
                            id="start")
+            yield Checkbox("update Cloudflare DNS for the imported domains "
+                           "(if a token is configured)", value=True, id="dns")
             with Horizontal(classes="buttons"):
                 yield Button("Preview", id="dry", variant="primary")
                 yield Button("Apply", id="apply")
@@ -1042,8 +1188,7 @@ class ImportScreen(FocusModal):
         self._render_bundles()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         typed = self.query_one("#bundle", Input).value.strip()
         selected = self.query_one("#bundle-select", Select).value
@@ -1061,11 +1206,10 @@ class ImportScreen(FocusModal):
             "bundle": os.path.abspath(bundle),
             "rename": self.query_one("#rename", Input).value.strip() or None,
             "start": self.query_one("#start", Checkbox).value,
+            "dns": self.query_one("#dns", Checkbox).value,
             "apply": event.button.id == "apply",
         })
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class FixScreen(FocusModal):
@@ -1103,13 +1247,10 @@ class FixScreen(FocusModal):
                 yield Button("Cancel", id="cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         self.dismiss({"apply": event.button.id == "apply"})
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class SettingsScreen(FocusModal):
@@ -1199,8 +1340,7 @@ class SettingsScreen(FocusModal):
         }
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         if event.button.id == "reset":
             cfg = core.CONFIG_DEFAULTS
@@ -1226,8 +1366,6 @@ class SettingsScreen(FocusModal):
             return
         self.dismiss({"path": path, "config": values})
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class HelpScreen(FocusModal):
@@ -1353,8 +1491,7 @@ class CommandPaletteScreen(FocusModal):
                 yield Button("Cancel", id="cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cancel":
-            self.dismiss(None)
+        if self._cancel_clicked(event):
             return
         sub = self.query_one("#sub", Select).value
         self.dismiss({
@@ -1363,8 +1500,6 @@ class CommandPaletteScreen(FocusModal):
             "dry": self.query_one("#dry", Checkbox).value,
         })
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 # =============================================================================
 # THE APP
@@ -1462,8 +1597,14 @@ class InventoryApp(App[None]):
                  extra_roots: Optional[List[str]] = None,
                  no_config: bool = False,
                  no_audit: bool = False,
-                 data_root_override: Optional[str] = None):
+                 data_root_override: Optional[str] = None,
+                 snapshot_cache: Optional[str] = None):
         super().__init__()
+        if snapshot_cache is None:
+            snapshot_cache = (
+                os.path.join(core.CACHE_ROOT, SNAPSHOT_CACHE_NAME)
+                if loader is None and core.CACHE_ENABLED else "")
+        self._snapshot_cache_path = snapshot_cache or None
         self.loader = loader or default_loader
         self.config = dict(config or core.CONFIG_DEFAULTS)
         self.config_path = config_path or core.CONFIG_PATH
@@ -1519,6 +1660,15 @@ class InventoryApp(App[None]):
             argv += ["--data-root", self.data_root_override]
         return argv
 
+    def _snapshot_scope(self) -> Dict[str, Any]:
+        return {
+            "config_path": self.config_path or "",
+            "caddy_root": self.caddy_root or "",
+            "extra_roots": list(self.extra_roots),
+            "data_root": core.STD_DATA_ROOT,
+            "services_dirs": list(core.SERVICES_DIRS),
+        }
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static(Text("starting…"), id="health", markup=False)
@@ -1567,6 +1717,8 @@ class InventoryApp(App[None]):
             for problem in self.config_problems:
                 self._log("⚠ config: " + problem)
         self.set_interval(1.0, self._ensure_focus)
+        if self._snapshot_cache_path:
+            self.load_cached_snapshot()
         self.refresh_data()
 
     def on_key(self, event: Any) -> None:
@@ -1646,6 +1798,52 @@ class InventoryApp(App[None]):
         domains.add_columns("Domain", "Container", "State", "Caddy net")
 
     # ---- data loading ---------------------------------------------------
+    @work(thread=True, group="snapshot-cache-load", exclusive=True)
+    def load_cached_snapshot(self) -> None:
+        path = self._snapshot_cache_path
+        if not path:
+            return
+        try:
+            snapshot = read_snapshot_cache(path, self._snapshot_scope())
+        except Exception:  # noqa: BLE001 - a cache must never break startup
+            snapshot = None
+        if snapshot is None:
+            return
+        try:
+            self.call_from_thread(self._apply_cached_snapshot, snapshot)
+        except Exception:  # noqa: BLE001 - app may be closing
+            pass
+
+    def _apply_cached_snapshot(self, snapshot: Snapshot) -> None:
+        # A fast refresh may already have produced the real snapshot.
+        if self.snapshot is not None:
+            return
+        self.snapshot = snapshot
+        self.stale = True
+        self._detail_cache.clear()
+        self._update_health()
+        self._populate_apps(select_name=self.selected_name)
+        when = time.strftime("%H:%M:%S",
+                             time.localtime(snapshot.loaded_at or time.time()))
+        if self.error_text:
+            self._set_banner(f"CACHED {when} — refresh failed; press r to retry",
+                             True)
+        elif not self.small_terminal:
+            self._set_banner(f"CACHED {when} — showing the last inventory "
+                             f"while a fresh scan runs", False)
+        self._set_status(f"cached inventory from {when} — refreshing…")
+
+    @work(thread=True, group="snapshot-cache-write", exclusive=True)
+    def save_cached_snapshot(self) -> None:
+        path = self._snapshot_cache_path
+        snapshot = self.snapshot
+        if not path or snapshot is None:
+            return
+        try:
+            write_snapshot_cache(path, snapshot, self._snapshot_scope())
+        except Exception:  # noqa: BLE001 - cache is only an optimization
+            pass
+
     @work(thread=True, exclusive=True, group="refresh")
     def refresh_data(self) -> None:
         self.call_from_thread(self._begin_refresh)
@@ -1674,6 +1872,8 @@ class InventoryApp(App[None]):
             self._set_banner("")
         self._update_health()
         self._populate_apps(select_name=self.selected_name)
+        if self._snapshot_cache_path:
+            self.save_cached_snapshot()
         err, warn = snapshot.total_err, snapshot.total_warn
         took = f" in {elapsed:.2f}s" if elapsed else ""
         self._set_status(f"refreshed {time.strftime('%H:%M:%S')}{took} · "
@@ -1772,6 +1972,8 @@ class InventoryApp(App[None]):
             self._render_volumes(self._selected_app())
         except Exception:  # noqa: BLE001
             pass
+        if self._snapshot_cache_path:
+            self.save_cached_snapshot()
 
     def _refresh_failed(self, exc: Exception) -> None:
         self.busy = False
@@ -2514,9 +2716,11 @@ class InventoryApp(App[None]):
 
     def _confirm_then_run(self, argv: List[str], label: str,
                           danger: bool = True,
-                          require_text: Optional[str] = None) -> None:
+                          require_text: Optional[str] = None,
+                          extra: str = "") -> None:
         body = (core.PROG + " " + " ".join(core.shq(x) for x in argv)
-                + "\n\nThis is the Apply step; it can change files/data.")
+                + "\n\nThis is the Apply step; it can change files/data."
+                + (extra or ""))
         body = core.redact_secrets(body)
         self.push_screen(
             ConfirmScreen(f"Confirm {label}", body, default=False,
@@ -2649,9 +2853,10 @@ class InventoryApp(App[None]):
             if not result:
                 return
             bundle = result["bundle"]
+            dns = bool(result.get("dns", True))
             if not result["apply"]:
                 argv = build_import_cmd(bundle, result["rename"],
-                                        result["start"], False)
+                                        result["start"], False, dns=dns)
                 self._run_command(argv, "import preview", False)
                 return
             self._precheck_import(bundle, result)
@@ -2692,9 +2897,18 @@ class InventoryApp(App[None]):
             self.call_from_thread(self.notify, "bundle refused; see the log",
                                   severity="error")
             return
-        argv = build_import_cmd(bundle, result["rename"], result["start"], True)
+        argv = build_import_cmd(bundle, result["rename"], result["start"], True,
+                                dns=bool(result.get("dns", True)))
         target = result["rename"] or manifest.get("app") or ""
-        self.call_from_thread(self._confirm_then_run, argv, "import", True, target)
+        extra = ""
+        if result.get("dns", True) and manifest.get("domains"):
+            extra = (
+                "\n\nCloudflare DNS: after the files are restored, the imported "
+                "domains are re-pointed at this VPS when CLOUDFLARE_API_TOKEN or "
+                "~/.cloudflarekey is available. " + core.PROG + " import --dry-run "
+                "prints the exact plan first; untick the DNS box to skip.")
+        self.call_from_thread(self._confirm_then_run, argv, "import", True,
+                              target, extra)
 
     @work(thread=True, group="bundles", exclusive=True)
     def _discover_bundles(self, screen: ImportScreen) -> None:

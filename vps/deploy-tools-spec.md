@@ -523,7 +523,8 @@ can describe a multi-GB bundle without decompressing the payload):
 
 ```text
 deploy-tools.bundle.json  manifest: app, layout 2, fingerprint "tree-v2",
-                          compose_file, containers, domains, per-payload
+                          compose_file, containers, domains, source_ips,
+                          per-payload
                           checksums/sizes, env_included, skipped mounts, git
                           (remote/branch/commit/included; never a token)
 service/                  the compose dir (.env included unless --no-env);
@@ -582,6 +583,11 @@ caddy/Caddyfile.inline    the whole monolith when the app is defined inline
   "re-run with --stop" and the half-written bundle is removed.
 - One copy per host path / volume, shared by every container mounting it.
 - Docker images are **not** packed (they come from registry/build).
+- Public IPs: export detects this host's public IPv4/IPv6 and stores them as
+  `source_ips` (`--source-ipv4` / `--source-ipv6` override; `--no-source-ip`
+  skips detection). They let import notice when a domain no longer points at
+  the server the bundle came from. No Cloudflare credential is ever put in a
+  bundle.
 - Prints the bundle path, its size and sha256; chmod 600 because `.env` may
   be inside.
 
@@ -617,6 +623,61 @@ caddy/Caddyfile.inline    the whole monolith when the app is defined inline
 7. Records `state: IMPORTED` in the ledger, prints the next steps
    (`docker compose up -d`, caddy reload). `--start` runs the compose up;
    caddy is never reloaded automatically.
+8. Optional Cloudflare DNS repointing (below) runs after the files are in
+   place, and after a successful `--start` when requested. The single import
+   confirmation covers all path rewrites and Caddy placement, so no per-file
+   question appears once the import has started.
+
+### Cloudflare DNS repointing (optional)
+
+The manifest's `domains` are the service's Caddy hostnames. Import can point
+them at this host. It only touches hostnames whose zone is visible to the
+configured API token (needs `Zone:Read` + `DNS:Edit`); anything outside the
+token is listed as skipped and never changed. The token comes from
+`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_TOKEN_FILE`, or a `chmod 600`
+`~/.cloudflarekey` holding the bare token, `CLOUDFLARE_API_TOKEN=...`, or JSON.
+The token is never written into a bundle.
+
+Planning runs before the import confirmation, and all questions happen there:
+
+- The new server's public IPv4/IPv6 are detected (`--dns-ipv4` /
+  `--dns-ipv6` override). The old server's IPs come from the bundle.
+- Each bundle domain is matched to the longest visible zone; its A, AAAA and
+  CNAME records are read. A CNAME to `*.cfargotunnel.com` is left unchanged.
+- Any hostname in a visible zone that resolves to the new server (A/AAAA
+  content or a CNAME chain) is offered as a CNAME target, same-zone candidates
+  first. Existing A/AAAA records are updated in place or can switch to a
+  CNAME; switching between CNAME and A/AAAA deletes the conflicting record(s)
+  first and then creates the new type, with rollback on failure. Proxy and
+  TTL settings are kept from the existing record; a record created from
+  scratch is proxy-off with TTL auto.
+- If the current record does not point at the old server IP from the bundle,
+  the plan says so and asks once whether to update it anyway. Without source
+  IPs (older bundles) the record is updated with a note that it could not be
+  verified.
+- A missing record is offered for creation (A/AAAA, a CNAME target, or a new
+  hostname for the new server). A new hostname can be A/AAAA to the new server
+  or a CNAME to a name that already resolves there.
+- In interactive mode these choices and the mismatch/missing confirmations
+  come before the single "Import ... here?" confirmation. After that, the
+  file restore, Caddy placement, optional start, and DNS changes run without
+  another question. `--dry-run` prints the plan without prompting.
+- With `--yes`, no TTY, or the TUI, the safe automatic plan is used: existing
+  A/AAAA records update in place, an existing CNAME prefers the first
+  candidate resolving to the new server, missing records are created directly,
+  and a note is printed when several candidates existed. The TUI import dialog
+  has an opt-out checkbox that passes `--no-dns`.
+
+Flags: `--no-dns` skips DNS entirely; `--dns-target HOSTNAME` reuses an
+existing hostname that resolves to the new server; `--dns-create-target
+HOSTNAME` creates that hostname (A/AAAA) and CNAMEs the domains to it;
+`--dns-direct` forces A/AAAA. The last three are mutually exclusive.
+
+A DNS change that fails while applying is reported with the zone and reason
+and makes the command exit non-zero, but never rolls back the imported app.
+A plan that cannot run at all (no token, no visible zone, IP detection failed,
+invalid target) is printed as a warning and the import still succeeds without
+changing DNS. Fix the record in Cloudflare rather than re-importing the app.
 
 `--rename=NEW` restores under a different app name: service keys,
 `container_name`, `depends_on`/aliases, caddy upstreams and the
@@ -758,6 +819,18 @@ The read-only inventory is unchanged in output but much cheaper:
   volume sizes in a background worker after the inventory is displayed.
 - Compose discovery skips hidden and dependency folders (`node_modules`,
   venv/site-packages, `__pycache__`).
+- Independent inventory reads run concurrently (containers, compose projects,
+  networks, compose-file discovery, Caddy discovery). A healthy
+  `docker_health` no longer runs `docker context inspect`; that endpoint is
+  looked up only for the error card. The compose-plugin version is cached for
+  60s so back-to-back refreshes skip that subprocess.
+- The TUI writes the last successful inventory to
+  `~/.cache/deploy-tools/tui-snapshot.json` (0600, scope-checked, git remote
+  credentials redacted; `INVENTORY_NO_CACHE=1` disables it). Startup shows that
+  cached snapshot immediately and refreshes in a worker, so the first visible
+  data no longer waits for the full Docker walk. The cache is never a
+  replacement for the fresh read: it is marked `CACHED`/`STALE`, refreshed in
+  the background, and rewritten on success.
 - The TUI shows the refresh duration and reuses the same caches across
   refreshes; the fix loop benefits from them too. Bundle-picker scans run in a
   worker (the dialog opens immediately), filter input is debounced, and detail

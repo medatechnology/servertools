@@ -10,7 +10,11 @@ Collections of tools for servers — mostly shell scripts and small apps.
 - `cloudflare-tool.sh` — Cloudflare DNS/tunnel helper (token from `CLOUDFLARE_API_TOKEN`).
 - `generate-random.sh`, `remove-teleport.sh`, `reset-git.sh` — one-shot maintenance helpers.
 - `vps/` — Docker/Caddy **inventory, drift detector and safe migrator** (Python stdlib;
-  optional Textual TUI). Start at `vps/deploy-tools-spec.md`.
+  optional Textual TUI). `export`/`import` can also re-point an app's domains
+  at the new VPS through Cloudflare using `$CLOUDFLARE_API_TOKEN` or a
+  `chmod 600` `~/.cloudflarekey`. The TUI shows its last cached snapshot
+  immediately while refreshing in the background. Start at
+  `vps/deploy-tools-spec.md`.
 - `S-Stack/` — portable **coding standard** + copy-ready templates for new projects.
   Start at `S-Stack/README.md`.
 

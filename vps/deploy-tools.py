@@ -18,7 +18,8 @@ Subcommands:
   fix           Interactive/--fix-all migration loop (volumes, networks, paths, renames)
   move          Move/rename an app to the standard layout
   export        Bundle one app (compose + data + caddy) into a single .tar.gz
-  import        Import a bundle on another VPS in the standard layout
+  import        Import a bundle on another VPS in the standard layout; optionally
+                re-point the app's domains through Cloudflare DNS
   migrate-vol   Migrate ANY named volume -> bind mount (DB, redis, object store, generic)
   migrate-db    Alias of migrate-vol that also runs a DB health probe
   unmigrate     Roll back a migrate-vol (restore compose, use the kept volume)
@@ -35,6 +36,7 @@ import argparse
 import copy
 import difflib
 import hashlib
+import ipaddress
 import json
 import os
 import posixpath
@@ -49,6 +51,9 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -429,8 +434,9 @@ def _classify_docker_error(err: str) -> Tuple[str, List[str]]:
 
 def docker_health() -> Dict[str, Any]:
     """One authoritative check: is there a usable Docker CLI + daemon?"""
+    global _DOCKER_COMPOSE_VERSION_CACHE, _DOCKER_COMPOSE_VERSION_AT
     h: Dict[str, Any] = {"ok": False, "server": "", "compose": "",
-                         "endpoint": _docker_endpoint()}
+                         "endpoint": ""}
     if not shutil.which("docker"):
         h["problem"] = ToolError(
             "the docker command is not installed",
@@ -438,28 +444,55 @@ def docker_health() -> Dict[str, Any]:
             cause="no `docker` executable on PATH",
             fixes=install_hints())
         return h
-    try:
-        p = run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=10)
-    except ToolError as e:
-        h["problem"] = e
-        return h
-    if p.returncode != 0:
-        err = (p.stderr or "").strip()
-        cause, fixes = _classify_docker_error(err)
-        h["problem"] = ToolError(
-            "cannot reach the Docker daemon — the inventory would be a lie",
-            fields=[("tried", "docker info"),
-                    ("endpoint", h["endpoint"]),
-                    ("error", first_line(err) or f"exit {p.returncode}")],
-            cause=cause, fixes=fixes,
-            notes=["Nothing was listed and no files were changed."])
-        return h
-    h["ok"] = True
-    h["server"] = (p.stdout or "").strip()
-    try:
-        c = run(["docker", "compose", "version", "--short"], timeout=10)
+    # The context/endpoint lookup is only useful when docker info fails; doing
+    # it on every healthy refresh used to add a whole extra docker subprocess.
+    cached_compose = None
+    if (_DOCKER_COMPOSE_VERSION_CACHE is not None
+            and time.time() - _DOCKER_COMPOSE_VERSION_AT
+            < DOCKER_COMPOSE_VERSION_TTL):
+        cached_compose = _DOCKER_COMPOSE_VERSION_CACHE
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_info = ex.submit(run, ["docker", "info", "--format",
+                                 "{{.ServerVersion}}"], timeout=10)
+        f_compose = (None if cached_compose is not None
+                     else ex.submit(run, ["docker", "compose", "version",
+                                          "--short"], timeout=10))
+        try:
+            p = f_info.result()
+        except ToolError as e:
+            h["problem"] = e
+            return h
+        if p.returncode != 0:
+            err = (p.stderr or "").strip()
+            cause, fixes = _classify_docker_error(err)
+            h["endpoint"] = _docker_endpoint()
+            h["problem"] = ToolError(
+                "cannot reach the Docker daemon — the inventory would be a lie",
+                fields=[("tried", "docker info"),
+                        ("endpoint", h["endpoint"]),
+                        ("error", first_line(err) or f"exit {p.returncode}")],
+                cause=cause, fixes=fixes,
+                notes=["Nothing was listed and no files were changed."])
+            return h
+        h["ok"] = True
+        h["server"] = (p.stdout or "").strip()
+        if cached_compose is not None:
+            h["compose"] = cached_compose
+            return h
+        try:
+            c = f_compose.result()
+        except ToolError:
+            h["compose_problem"] = ToolError(
+                "the docker compose v2 plugin is missing",
+                fields=[("tried", "docker compose version")],
+                cause="`docker compose` is not a docker subcommand on this host",
+                fixes=install_hints("docker compose v2 plugin"))
+            return h
         if c.returncode == 0:
             h["compose"] = (c.stdout or "").strip()
+            if h["compose"]:
+                _DOCKER_COMPOSE_VERSION_CACHE = h["compose"]
+                _DOCKER_COMPOSE_VERSION_AT = time.time()
         else:
             h["compose_problem"] = ToolError(
                 "the docker compose v2 plugin is missing",
@@ -467,12 +500,6 @@ def docker_health() -> Dict[str, Any]:
                         ("error", first_line(c.stderr))],
                 cause="`docker compose` is not a docker subcommand on this host",
                 fixes=install_hints("docker compose v2 plugin"))
-    except ToolError:
-        h["compose_problem"] = ToolError(
-            "the docker compose v2 plugin is missing",
-            fields=[("tried", "docker compose version")],
-            cause="`docker compose` is not a docker subcommand on this host",
-            fixes=install_hints("docker compose v2 plugin"))
     return h
 
 
@@ -1427,6 +1454,9 @@ def find_compose_files(roots: List[str]) -> List[str]:
     return found
 
 COMPOSE_VERSION = ""
+DOCKER_COMPOSE_VERSION_TTL = 60.0
+_DOCKER_COMPOSE_VERSION_CACHE: Optional[str] = None
+_DOCKER_COMPOSE_VERSION_AT = 0.0
 _COMPOSE_NORM_MEM: Dict[str, Dict[str, Any]] = {}
 _COMPOSE_NORM_LOCK = threading.Lock()
 COMPOSE_CACHE_MAX_FILES = 400
@@ -1907,16 +1937,29 @@ def collect_caddy_domains(caddy_root: Optional[str],
 def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[str]) -> Tuple[List[AppInfo], Dict[str, Any]]:
     ctx: Dict[str, Any] = {}
     # Discover (each of these raises a card on failure instead of pretending
-    # the host is empty)
-    raw = docker_containers_all()
-    containers = inspect_containers(raw)
-    projects = docker_compose_projects()
+    # the host is empty). They are independent reads, so run them together;
+    # serial docker subprocesses were the largest fixed cost of a TUI refresh.
     services_roots = expand_roots(SERVICES_DIRS + extra_services_roots)
-    compose_files = find_compose_files(services_roots)
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        f_projects = ex.submit(docker_compose_projects)
+        f_networks = ex.submit(docker_network_list)
+        f_compose_files = ex.submit(find_compose_files, services_roots)
+        f_daemon = ex.submit(daemon_log_defaults)
+        raw = docker_containers_all()
 
-    searched: List[str] = []
-    caddy_root, caddyfile = find_caddy_root(caddy_root_cli, raw, searched)
-    caddy_entries = collect_caddy_domains(caddy_root, caddyfile)
+        def _search_caddy() -> Tuple[List[str], Optional[str], Optional[str],
+                                     List[Tuple[str, str, str, str, bool]]]:
+            found: List[str] = []
+            root, cf = find_caddy_root(caddy_root_cli, raw, found)
+            return found, root, cf, collect_caddy_domains(root, cf)
+
+        f_caddy = ex.submit(_search_caddy)
+        containers = inspect_containers(raw)
+        projects = f_projects.result()
+        net_infos = f_networks.result()
+        compose_files = f_compose_files.result()
+        daemon_log = f_daemon.result()
+        searched, caddy_root, caddyfile, caddy_entries = f_caddy.result()
     caddy_ctr = find_caddy_container(raw)
     caddy_nets: List[str] = []
     caddy_mounts: List[str] = []
@@ -1928,7 +1971,6 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
         caddy_nets = list(((caddy_ctr.get("NetworkSettings") or {}).get("Networks") or {}).keys())
         caddy_mounts = [m.get("Destination") or "" for m in (caddy_ctr.get("Mounts") or [])]
 
-    net_infos = docker_network_list()
     ctx.update({
         "caddy_root": caddy_root,
         "caddyfile": caddyfile,
@@ -1943,7 +1985,7 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
         "resolved_upstreams": {},
         "compose_files": compose_files,
         "services_roots": services_roots,
-        "daemon_log": daemon_log_defaults(),
+        "daemon_log": daemon_log,
     })
 
     # Map upstream host -> domain(s) and source file
@@ -1953,8 +1995,6 @@ def build_inventory(caddy_root_cli: Optional[str], extra_services_roots: List[st
 
     # Build apps from compose projects first
     apps: Dict[str, AppInfo] = {}
-    cwd = os.getcwd()
-
     for pj in projects:
         name = pj.get("Name") or ""
         wd = pj.get("ConfigFiles", "")
@@ -2184,9 +2224,6 @@ def run_checks(apps: List[AppInfo], ctx: Dict[str, Any]) -> List[Issue]:
     resolved = ctx.get("resolved_upstreams") or {}
     caddy_nets = ctx.get("caddy_nets") or []
     docker_nets = ctx.get("docker_nets") or []
-    net_infos = ctx.get("network_infos") or []
-    net_driver = {n.name: n.driver for n in net_infos}
-    by_app = {a.name: a for a in apps}
     ctr_index: Dict[str, ContainerInfo] = {ci.name: ci for a in apps for ci in a.containers}
     daemon_log = ctx.get("daemon_log") or {"rotates": False, "found": False,
                                            "driver": ""}
@@ -3189,7 +3226,6 @@ def write_file_confirm(path: str, new_content: str, yes: bool, dry_run: bool) ->
         return True
     if not confirm("Apply this change?", default=False, yes=yes):
         return False
-    existed = os.path.exists(path)
     bak = backup_file(path)
     try:
         write_text_file(path, new_content)
@@ -3236,7 +3272,7 @@ def ensure_alpine(allow_pull: bool = True) -> bool:
             cause="the copy/verify step needs a tiny shell image on this host",
             fixes=[f"docker pull {ALPINE_IMAGE}",
                    "fix registry access / `docker login` if it is private",
-                   f"or set INVENTORY_ALPINE_IMAGE=<a mirrored image>",
+                   "or set INVENTORY_ALPINE_IMAGE=<a mirrored image>",
                    "without it, volume verification cannot run"])
         return False
     _ALPINE_OK = True
@@ -3851,11 +3887,7 @@ def legacy_dir_fingerprint(path: str, mode: str) -> Optional[str]:
     return legacy_tree_fingerprint(["-v", f"{path}:/from:ro"], mode)
 
 
-def legacy_path_fingerprint(path: str, mode: str) -> Optional[str]:
-    if mode == "none":
-        return None
-    if os.path.isdir(path):
-        return legacy_dir_fingerprint(path, mode)
+def _file_fingerprint(path: str, mode: str) -> Optional[str]:
     if not os.path.isfile(path):
         return None
     if mode == "size":
@@ -3864,6 +3896,14 @@ def legacy_path_fingerprint(path: str, mode: str) -> Optional[str]:
         except OSError:
             return None
     return file_sha256(path)
+
+
+def legacy_path_fingerprint(path: str, mode: str) -> Optional[str]:
+    if mode == "none":
+        return None
+    if os.path.isdir(path):
+        return legacy_dir_fingerprint(path, mode)
+    return _file_fingerprint(path, mode)
 
 
 def verify_volume_copy(volname: str, target: str, mode: str = "hash"
@@ -4666,7 +4706,7 @@ def cmd_add_network(args, ctx, apps):
             fields=[("requested", target),
                     ("available", ", ".join(sorted(existing)) or "(none)")],
             cause="reusing a network requires it to exist; this tool will not create it under another name",
-            fixes=[f"docker network ls",
+            fixes=["docker network ls",
                    f"{PROG} add-network {app.name} --create   # create {DEFAULT_NET} instead"])
     if st.state == "unknown":
         return report_problem(
@@ -4764,7 +4804,7 @@ def cmd_add_network(args, ctx, apps):
         print(f"  {C.DIM}they use the project-default network and will NOT be reachable "
               f"from caddy until they join {target}:{C.R}")
         print(f"  {C.DIM}add this by hand (keeps default connectivity):{C.R}")
-        print(f"    services:")
+        print("    services:")
         for s in manual:
             print(f"      {s}:")
             print(f"        networks: [default, {DEFAULT_NET}]")
@@ -5091,6 +5131,18 @@ def verify_move_rewrites(app: AppInfo, moves: List[Dict[str, Any]]) -> List[str]
     return problems
 
 
+def _print_move_problems(problems: List[Dict[str, Any]]) -> None:
+    for p in problems:
+        if p.get("kind") == "collision":
+            print(f"   - {p.get('dst')} would receive both:")
+            for src in p.get("sources") or []:
+                print(f"       {src}")
+        elif p.get("kind") == "exists":
+            print(f"   - {p.get('dst')} already exists (from {p.get('src')})")
+        else:
+            print(f"   - {p.get('kind')}: {p.get('src')} -> {p.get('dst')}")
+
+
 def _resolve_data_plan(args, app: AppInfo, paths: List[str], dst_data: str
                        ) -> Tuple[Optional[str], List[Dict[str, Any]], List[str],
                                   List[Dict[str, Any]], bool]:
@@ -5119,13 +5171,7 @@ def _resolve_data_plan(args, app: AppInfo, paths: List[str], dst_data: str
         print(f"{C.B}Data folders need a decision before I touch anything{C.R}")
         print("  I was about to move these host folders, but their new locations")
         print("  would land on each other or already contain something:")
-        for p in problems:
-            if p["kind"] == "collision":
-                print(f"   - {p['dst']} would receive both:")
-                for s in p["sources"]:
-                    print(f"       {s}")
-            elif p["kind"] == "exists":
-                print(f"   - {p['dst']} already exists (from {p['src']})")
+        _print_move_problems(problems)
         choice = interactive_choice(
             "How should I place the data folders?",
             "Nothing has been changed yet. Choose 1 unless you know you want "
@@ -5253,7 +5299,7 @@ def cmd_move(args, ctx, apps):
 
     if args.dry_run:
         if problems:
-            _print_move_plan([], [], problems)
+            _print_move_problems(problems)
             print(f"{C.DIM}DRY RUN: the apply step would ask you how to place "
                   f"the data folders. Nothing changed.{C.R}")
         else:
@@ -5270,8 +5316,6 @@ def cmd_move(args, ctx, apps):
     down_done = False
     moved_service = False
     data_moves: List[Tuple[str, str]] = []
-    moved_srcs = {m["src"] for m in moves}
-
     def restart_original():
         if down_done and os.path.isfile(orig_compose):
             p = compose("-f", orig_compose, "up", "-d", cwd=src_service)
@@ -5644,8 +5688,8 @@ def _git_auth_fixes(url: str) -> List[str]:
         "    git config --global credential.helper store",
         "    git pull   # then: chmod 600 ~/.git-credentials",
         "  option C — SSH instead of HTTPS:",
-        f"    git remote set-url origin git@github.com:<org>/<repo>.git",
-        f"verify: git -C <app-root> ls-remote --heads origin",
+        "    git remote set-url origin git@github.com:<org>/<repo>.git",
+        "verify: git -C <app-root> ls-remote --heads origin",
     ]
 
 
@@ -5736,6 +5780,1345 @@ def check_git_remote(app: AppInfo) -> bool:
 
 
 # =============================================================================
+# CLOUDFLARE DNS  (optional: point the app's domains at the importing VPS)
+# =============================================================================
+
+# An API token (Dashboard -> My Profile -> API Tokens) needs Zone:Read and
+# DNS:Edit for the zones it should touch. The token is never written into a
+# bundle: the source host is exported; the target host has its own credential.
+CLOUDFLARE_API = "https://api.cloudflare.com/client/v4"
+CLOUDFLARE_TOKEN_FILE = os.path.expanduser("~/.cloudflarekey")
+CLOUDFLARE_TIMEOUT = 15
+CLOUDFLARE_DNS_TYPES = ("A", "AAAA", "CNAME")
+PUBLIC_IPV4_URLS = [
+    "https://api.ipify.org",
+    "https://ipv4.icanhazip.com",
+    "https://checkip.amazonaws.com",
+]
+PUBLIC_IPV6_URLS = [
+    "https://api6.ipify.org",
+    "https://ipv6.icanhazip.com",
+]
+
+
+class CloudflareError(RuntimeError):
+    """Cloudflare/API/transport error with no secret in the message."""
+
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+
+def _norm_dns_name(name: Any) -> str:
+    s = str(name or "").strip().lower()
+    return s[:-1] if s.endswith(".") else s
+
+
+def _is_dns_name(name: str) -> bool:
+    """A plain FQDN usable as a CNAME target (no wildcard, no zone apex rules)."""
+    n = _norm_dns_name(name)
+    if not n or n.startswith("*.") or len(n) > 253:
+        return False
+    if normalize_ip(n):
+        return False
+    labels = n.split(".")
+    if len(labels) < 2:
+        return False
+    return all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+               for label in labels)
+
+
+def _dns_hostname(raw: Any) -> str:
+    """The hostname part of a Caddy-style site address (scheme/port/path)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    url = s if "://" in s else "//" + s
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        host = None
+    return _norm_dns_name(host or "")
+
+
+def normalize_ip(value: Any, version: Optional[int] = None) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        ip = ipaddress.ip_address(str(value).strip().strip("[]"))
+    except ValueError:
+        return None
+    if version is not None and ip.version != version:
+        return None
+    return str(ip)
+
+
+def _cloudflare_token_from_text(text: str) -> Optional[str]:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            obj = None
+        if isinstance(obj, dict):
+            for key in ("CLOUDFLARE_API_TOKEN", "cloudflare_api_token",
+                        "api_token", "token"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.lower().startswith("export "):
+            s = s[7:].strip()
+        if "=" in s:
+            key, val = s.split("=", 1)
+            if key.strip().upper() in ("CLOUDFLARE_API_TOKEN", "CF_API_TOKEN",
+                                       "API_TOKEN"):
+                val = val.strip().strip("'\"").strip()
+                if val:
+                    return val
+            continue
+        val = s.strip("'\"").strip()
+        if val:
+            # A flat file may contain just the token.
+            return val
+    return None
+
+
+def find_cloudflare_token() -> Tuple[Optional[str], str, List[str]]:
+    """Token from CLOUDFLARE_API_TOKEN, then an explicit file, then
+    ~/.cloudflarekey. The file may hold the bare token, KEY=value, or JSON."""
+    notes: List[str] = []
+    env_token = (os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    if env_token:
+        return env_token, "CLOUDFLARE_API_TOKEN", notes
+    explicit = (os.environ.get("CLOUDFLARE_API_TOKEN_FILE") or "").strip()
+    paths = ([os.path.expanduser(explicit)] if explicit
+             else [os.path.expanduser(CLOUDFLARE_TOKEN_FILE)])
+    for path in paths:
+        if not os.path.isfile(path):
+            if explicit:
+                notes.append(f"Cloudflare token file not found: {path}")
+            continue
+        try:
+            raw = read_text_file(path)
+        except OSError as e:
+            notes.append(f"cannot read Cloudflare token file {path}: "
+                         f"{getattr(e, 'strerror', None) or e}")
+            continue
+        token = _cloudflare_token_from_text(raw)
+        if token:
+            try:
+                if (os.stat(path).st_mode & 0o077):
+                    notes.append(f"{path} is readable by other users; "
+                                 f"run: chmod 600 {path}")
+            except OSError:
+                pass
+            return token, path, notes
+        notes.append(f"no API token found in {path}")
+    return None, "", notes
+
+
+def _cloudflare_error_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    parts = []
+    for err in data.get("errors") or []:
+        if isinstance(err, dict):
+            code = err.get("code")
+            msg = err.get("message") or ""
+            parts.append(f"{code} {msg}".strip())
+        else:
+            parts.append(str(err))
+    return "; ".join(p for p in parts if p)
+
+
+def cf_api(method: str, path: str, token: str, payload: Any = None,
+           query: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    qs = urllib.parse.urlencode(query) if query else ""
+    url = CLOUDFLARE_API + path + (("?" + qs) if qs else "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "deploy-tools",
+    }
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers,
+                                 method=method.upper())
+    raw = ""
+    try:
+        with urllib.request.urlopen(req, timeout=CLOUDFLARE_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            raw = ""
+        detail = ""
+        try:
+            detail = _cloudflare_error_text(json.loads(raw))
+        except (json.JSONDecodeError, TypeError):
+            detail = first_line(raw)
+        raise CloudflareError(
+            f"Cloudflare API {method.upper()} {path} failed "
+            f"({e.code}): {detail or e.reason}", e.code)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", None) or e
+        raise CloudflareError(f"cannot reach Cloudflare: {reason}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise CloudflareError("Cloudflare returned a non-JSON response")
+    if not data.get("success"):
+        raise CloudflareError(_cloudflare_error_text(data) or "request failed")
+    return data
+
+
+def cf_paged(path: str, token: str, query: Optional[Dict[str, Any]] = None,
+             per_page: int = 100, max_pages: int = 500) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    page = 1
+    while page <= max_pages:
+        q = dict(query or {})
+        q["page"] = page
+        q["per_page"] = per_page
+        data = cf_api("GET", path, token, query=q)
+        out.extend(r for r in (data.get("result") or []) if isinstance(r, dict))
+        try:
+            total = int((data.get("result_info") or {}).get("total_pages") or 1)
+        except (TypeError, ValueError):
+            total = 1
+        if page >= total:
+            break
+        page += 1
+    return out
+
+
+def _fetch_public_ip(urls: List[str], version: int,
+                     timeout: float = 2.5) -> Optional[str]:
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "deploy-tools"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                text = resp.read(256).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - the next service may answer
+            continue
+        for line in text.splitlines():
+            ip = normalize_ip(line.strip(), version)
+            if ip:
+                return ip
+    return None
+
+
+def detect_public_ips(ipv4: Any = None, ipv6: Any = None
+                      ) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """Public IPv4/IPv6 of this host, with optional explicit overrides."""
+    notes: List[str] = []
+    v4 = normalize_ip(ipv4, 4)
+    v6 = normalize_ip(ipv6, 6)
+    if ipv4 and not v4:
+        notes.append(f"ignoring invalid IPv4: {ipv4}")
+    if ipv6 and not v6:
+        notes.append(f"ignoring invalid IPv6: {ipv6}")
+    if not v4:
+        v4 = _fetch_public_ip(PUBLIC_IPV4_URLS, 4)
+    if not v6:
+        v6 = _fetch_public_ip(PUBLIC_IPV6_URLS, 6)
+    return v4, v6, notes
+
+
+@dataclass
+class CloudflareDnsSnapshot:
+    zones: List[Dict[str, Any]] = field(default_factory=list)
+    records_by_name: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    notes: List[str] = field(default_factory=list)
+
+
+def cloudflare_snapshot(token: str) -> CloudflareDnsSnapshot:
+    snap = CloudflareDnsSnapshot()
+    snap.zones = cf_paged("/zones", token, per_page=50)
+    for zone in snap.zones:
+        zid = str(zone.get("id") or "")
+        zname = str(zone.get("name") or "")
+        if not zid:
+            continue
+        try:
+            records = cf_paged(f"/zones/{zid}/dns_records", token, per_page=100)
+        except CloudflareError as e:
+            snap.notes.append(f"zone {zname or zid}: cannot list DNS records "
+                              f"({e}); its domains are skipped")
+            continue
+        for raw in records:
+            rec = dict(raw)
+            rec["_zone_id"] = zid
+            rec["_zone_name"] = zname
+            name = _norm_dns_name(rec.get("name"))
+            if name:
+                snap.records_by_name.setdefault(name, []).append(rec)
+    return snap
+
+
+def _zone_for_name(name: str, zones: List[Dict[str, Any]]
+                   ) -> Optional[Dict[str, Any]]:
+    n = _norm_dns_name(name)
+    if n.startswith("*."):
+        n = n[2:]
+    best = None
+    best_len = -1
+    for zone in zones:
+        zn = _norm_dns_name(zone.get("name"))
+        if not zn:
+            continue
+        if n == zn or n.endswith("." + zn):
+            if len(zn) > best_len:
+                best = zone
+                best_len = len(zn)
+    return best
+
+
+def _resolve_host_ips(host: str) -> set:
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return set()
+    out = set()
+    for info in infos:
+        try:
+            raw = info[4][0]
+        except (IndexError, TypeError):
+            continue
+        ip = normalize_ip(str(raw).split("%", 1)[0])
+        if ip:
+            out.add(ip)
+    return out
+
+
+def _resolve_origin_ips(name: str, snapshot: CloudflareDnsSnapshot,
+                        cache: Dict[str, set], external_cache: Dict[str, set],
+                        depth: int = 0) -> set:
+    """IPs of a name using Cloudflare record content first (so proxying does
+    not hide the origin), then public DNS for names outside the token's zones."""
+    key = _norm_dns_name(name)
+    if not key:
+        return set()
+    if key in cache:
+        return cache[key]
+    if depth > 10:
+        return set()
+    recs = snapshot.records_by_name.get(key) or []
+    cnames = [r for r in recs if r.get("type") == "CNAME"]
+    if cnames:
+        target = _norm_dns_name(cnames[0].get("content"))
+        if target and target in snapshot.records_by_name:
+            ips = _resolve_origin_ips(target, snapshot, cache, external_cache,
+                                      depth + 1)
+        else:
+            ips = external_cache.get(target)
+            if ips is None:
+                ips = _resolve_host_ips(target)
+                external_cache[target] = ips
+    else:
+        ips = set()
+        for rec in recs:
+            if rec.get("type") in ("A", "AAAA"):
+                ip = normalize_ip(rec.get("content"))
+                if ip:
+                    ips.add(ip)
+        if not ips and not recs:
+            ips = external_cache.get(key)
+            if ips is None:
+                ips = _resolve_host_ips(key)
+                external_cache[key] = ips
+    cache[key] = ips
+    return ips
+
+
+def _record_brief(rec: Dict[str, Any]) -> str:
+    typ = str(rec.get("type") or "?")
+    content = str(rec.get("content") or "")
+    proxied = " (proxied)" if rec.get("proxied") else ""
+    return f"{typ} {content}{proxied}"
+
+
+def _web_summary(records: List[Dict[str, Any]]) -> str:
+    web = [r for r in records if r.get("type") in CLOUDFLARE_DNS_TYPES]
+    if not web:
+        return "(none)"
+    ordered = sorted(web, key=lambda r: (str(r.get("type") or ""),
+                                         str(r.get("content") or "")))
+    return ", ".join(_record_brief(r) for r in ordered)
+
+
+def _records_match_source(records: List[Dict[str, Any]],
+                          src4: Optional[str], src6: Optional[str],
+                          snapshot: CloudflareDnsSnapshot,
+                          cache: Dict[str, set],
+                          external_cache: Dict[str, set]) -> Optional[bool]:
+    results: List[Optional[bool]] = []
+    for rec in records:
+        typ = rec.get("type")
+        if typ == "A":
+            results.append(None if not src4 else
+                           normalize_ip(rec.get("content"), 4) == src4)
+        elif typ == "AAAA":
+            results.append(None if not src6 else
+                           normalize_ip(rec.get("content"), 6) == src6)
+        elif typ == "CNAME":
+            target = _norm_dns_name(rec.get("content"))
+            wanted = {ip for ip in (src4, src6) if ip}
+            if not target or not wanted:
+                results.append(None)
+            else:
+                got = _resolve_origin_ips(target, snapshot, cache, external_cache)
+                results.append(bool(got & wanted) if got else None)
+        else:
+            results.append(None)
+    if not results:
+        return None
+    if any(r is False for r in results):
+        return False
+    if all(r is True for r in results):
+        return True
+    return None
+
+
+def _find_target_candidates(snapshot: CloudflareDnsSnapshot,
+                            target_ips: List[str],
+                            exclude_names: set) -> List[Dict[str, Any]]:
+    """Hostnames in the token's zones that already point at the new server."""
+    wanted = {ip for ip in target_ips if ip}
+    if not wanted:
+        return []
+    exclude = {_norm_dns_name(n) for n in exclude_names}
+    cache: Dict[str, set] = {}
+    external_cache: Dict[str, set] = {}
+    found: Dict[str, Dict[str, Any]] = {}
+    for name, recs in snapshot.records_by_name.items():
+        if name.startswith("*.") or name in exclude:
+            continue
+        for rec in recs:
+            typ = rec.get("type")
+            if typ not in ("A", "AAAA"):
+                continue
+            ip = normalize_ip(rec.get("content"))
+            if ip and ip in wanted:
+                found[name] = {
+                    "name": name,
+                    "kind": typ,
+                    "zone_id": rec.get("_zone_id"),
+                    "zone_name": rec.get("_zone_name"),
+                    "detail": f"{typ} {rec.get('content')}",
+                }
+                break
+    for name, recs in snapshot.records_by_name.items():
+        if name in found or name.startswith("*.") or name in exclude:
+            continue
+        cnames = [r for r in recs if r.get("type") == "CNAME"]
+        if not cnames:
+            continue
+        if any(_norm_dns_name(r.get("content")).endswith(".cfargotunnel.com")
+               for r in cnames):
+            continue
+        origin = _resolve_origin_ips(name, snapshot, cache, external_cache)
+        if origin & wanted:
+            rec = cnames[0]
+            found[name] = {
+                "name": name,
+                "kind": "CNAME",
+                "zone_id": rec.get("_zone_id"),
+                "zone_name": rec.get("_zone_name"),
+                "detail": f"CNAME {rec.get('content')}",
+            }
+    return sorted(found.values(), key=lambda c: c["name"])
+
+
+def _record_restore_payload(rec: Dict[str, Any]) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "type": rec.get("type"),
+        "name": rec.get("name"),
+        "content": rec.get("content"),
+        "ttl": rec.get("ttl") or 1,
+        "proxied": bool(rec.get("proxied", False)),
+    }
+    return _with_record_meta(payload, rec)
+
+
+def _with_record_meta(payload: Dict[str, Any],
+                      base: Dict[str, Any]) -> Dict[str, Any]:
+    for key in ("comment", "tags"):
+        if base.get(key) is not None:
+            payload[key] = base.get(key)
+    return payload
+
+
+def _new_record_payload(name: str, typ: str, content: str,
+                        base: Optional[Dict[str, Any]] = None
+                        ) -> Dict[str, Any]:
+    base = base or {}
+    proxied = bool(base.get("proxied", False))
+    try:
+        ttl = int(base.get("ttl") or 1)
+    except (TypeError, ValueError):
+        ttl = 1
+    payload: Dict[str, Any] = {
+        "type": typ, "name": name, "content": content,
+        "ttl": 1 if proxied else ttl, "proxied": proxied,
+    }
+    return _with_record_meta(payload, base)
+
+
+def _cf_record_model(records: List[Dict[str, Any]], typ: str
+                     ) -> Optional[Dict[str, Any]]:
+    matches = sorted((r for r in records if r.get("type") == typ),
+                     key=lambda r: str(r.get("id") or ""))
+    return matches[0] if matches else None
+
+
+def _cf_current_records(token: str, zone_id: str,
+                        name: str) -> List[Dict[str, Any]]:
+    rows = cf_paged(f"/zones/{zone_id}/dns_records", token,
+                    {"name": name}, per_page=100)
+    return [r for r in rows if _norm_dns_name(r.get("name")) == name]
+
+
+def _cf_change_ops(current: List[Dict[str, Any]],
+                   change: Dict[str, Any]) -> List[Tuple[str, Any, Any]]:
+    """(delete, record, None) / (patch, record, {"content": new}) /
+    (create, payload, None), ordered so conflicting types are removed first."""
+    name = change["name"]
+    web = [r for r in current if r.get("type") in CLOUDFLARE_DNS_TYPES]
+    other = [r for r in current if r.get("type") not in CLOUDFLARE_DNS_TYPES]
+    mode = change.get("mode")
+    ops: List[Tuple[str, Any, Any]] = []
+    if mode == "direct":
+        wanted: Dict[str, str] = {}
+        for fam in change.get("families") or []:
+            ip = (change.get("ips") or {}).get(fam)
+            if ip:
+                wanted[fam] = ip
+        if not wanted:
+            raise CloudflareError(
+                f"no target IP is available for the requested record type(s) "
+                f"of {name}")
+        chosen: Dict[str, Dict[str, Any]] = {}
+        for fam in wanted:
+            rec = _cf_record_model(web, fam)
+            if rec:
+                chosen[fam] = rec
+        # Keep proxy/TTL settings even when the only old record has a family
+        # the new server no longer offers (AAAA-only -> IPv4-only).
+        base = (chosen.get("A") or chosen.get("AAAA")
+                or _cf_record_model(web, "CNAME")
+                or _cf_record_model(web, "A")
+                or _cf_record_model(web, "AAAA"))
+        reused = {str(r.get("id")) for r in chosen.values() if r.get("id")}
+        for rec in web:
+            if str(rec.get("id")) not in reused:
+                ops.append(("delete", rec, None))
+        for fam, rec in chosen.items():
+            if normalize_ip(rec.get("content"), 4 if fam == "A" else 6) \
+                    != wanted[fam]:
+                ops.append(("patch", rec, {"content": wanted[fam]}))
+        for fam, content in wanted.items():
+            if fam not in chosen:
+                ops.append(("create",
+                            _new_record_payload(name, fam, content, base), None))
+        return ops
+    if mode == "cname":
+        target = _norm_dns_name(change.get("target"))
+        if not target:
+            raise CloudflareError(f"missing CNAME target for {name}")
+        if target == name:
+            raise CloudflareError(f"CNAME loop: {name} cannot point to itself")
+        cnames = sorted((r for r in web if r.get("type") == "CNAME"),
+                        key=lambda r: str(r.get("id") or ""))
+        chosen_cname = cnames[0] if cnames else None
+        if chosen_cname is None and other:
+            conflict = ", ".join(sorted({str(r.get("type") or "?")
+                                         for r in other}))
+            raise CloudflareError(
+                f"cannot add a CNAME for {name}: other records exist "
+                f"({conflict}); a CNAME cannot coexist with them")
+        base = (chosen_cname or _cf_record_model(web, "A")
+                or _cf_record_model(web, "AAAA"))
+        reused = {str(chosen_cname.get("id"))} if chosen_cname else set()
+        for rec in web:
+            if str(rec.get("id")) not in reused:
+                ops.append(("delete", rec, None))
+        if chosen_cname:
+            if _norm_dns_name(chosen_cname.get("content")) != target:
+                ops.append(("patch", chosen_cname, {"content": target}))
+        else:
+            ops.append(("create",
+                        _new_record_payload(name, "CNAME", target, base), None))
+        return ops
+    raise CloudflareError(f"unknown DNS change mode: {mode!r}")
+
+
+def _cf_execute_ops(token: str, zone_id: str,
+                    ops: List[Tuple[str, Any, Any]]) -> List[Tuple[str, Any, Any]]:
+    done: List[Tuple[str, Any, Any]] = []
+    try:
+        for kind, rec, extra in ops:
+            if kind == "delete":
+                cf_api("DELETE", f"/zones/{zone_id}/dns_records/{rec['id']}", token)
+                done.append((kind, rec, extra))
+            elif kind == "patch":
+                cf_api("PATCH", f"/zones/{zone_id}/dns_records/{rec['id']}",
+                       token, payload=extra)
+                done.append((kind, rec, extra))
+            elif kind == "create":
+                data = cf_api("POST", f"/zones/{zone_id}/dns_records",
+                              token, payload=rec)
+                done.append((kind, dict(data.get("result") or {}), None))
+            else:
+                raise CloudflareError(f"unknown DNS operation: {kind}")
+    except CloudflareError as e:
+        rollback_errors: List[str] = []
+        for kind, rec, extra in reversed(done):
+            try:
+                if kind == "create" and rec.get("id"):
+                    cf_api("DELETE",
+                           f"/zones/{zone_id}/dns_records/{rec['id']}", token)
+                elif kind == "delete":
+                    cf_api("POST", f"/zones/{zone_id}/dns_records",
+                           token, payload=_record_restore_payload(rec))
+                elif kind == "patch":
+                    cf_api("PATCH",
+                           f"/zones/{zone_id}/dns_records/{rec['id']}",
+                           token, payload={"content": rec.get("content") or ""})
+            except CloudflareError as rb:
+                rollback_errors.append(str(rb))
+        suffix = ("; rollback incomplete: " + "; ".join(rollback_errors[:3])
+                  if rollback_errors else "; the changes for this name were rolled back")
+        raise CloudflareError(str(e) + suffix, getattr(e, "status", None))
+    return done
+
+
+def _describe_ops(ops: List[Tuple[str, Any, Any]]) -> str:
+    parts = []
+    for kind, rec, extra in ops:
+        if kind == "create":
+            parts.append(f"create {rec.get('type')} {rec.get('content')}")
+        elif kind == "delete":
+            parts.append(f"remove {rec.get('type')} {rec.get('content')}")
+        elif kind == "patch":
+            parts.append(f"update {rec.get('type')} {rec.get('content')} -> "
+                         f"{(extra or {}).get('content')}")
+    return "; ".join(parts)
+
+
+def _cf_apply_change(token: str, change: Dict[str, Any]) -> str:
+    zone_id = str(change.get("zone_id") or "")
+    name = _norm_dns_name(change.get("name"))
+    if not zone_id or not name:
+        raise CloudflareError("DNS change has no zone or name")
+    current = _cf_current_records(token, zone_id, name)
+    ops = _cf_change_ops(current, change)
+    if not ops:
+        return "already correct"
+    text = _describe_ops(ops)
+    _cf_execute_ops(token, zone_id, ops)
+    return text
+
+
+@dataclass
+class CloudflareDnsPlan:
+    token: str = ""
+    token_source: str = ""
+    changes: List[Dict[str, Any]] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    target_ips: Dict[str, Optional[str]] = field(default_factory=dict)
+    source_ips: Dict[str, Optional[str]] = field(default_factory=dict)
+    checked: bool = False
+
+
+def _print_cloudflare_plan(plan: CloudflareDnsPlan) -> None:
+    if not (plan.changes or plan.errors or plan.skipped or plan.notes
+            or plan.checked):
+        return
+    print()
+    head = f"{C.B}Cloudflare DNS{C.R}"
+    if plan.token_source:
+        head += f"  {C.DIM}token: {plan.token_source}{C.R}"
+    print(head)
+    if plan.checked:
+        old = ", ".join([
+            f"IPv4 {plan.source_ips.get('ipv4')}" if plan.source_ips.get("ipv4") else "",
+            f"IPv6 {plan.source_ips.get('ipv6')}" if plan.source_ips.get("ipv6") else "",
+        ]).strip(", ")
+        new = ", ".join([
+            f"IPv4 {plan.target_ips.get('ipv4')}" if plan.target_ips.get("ipv4") else "",
+            f"IPv6 {plan.target_ips.get('ipv6')}" if plan.target_ips.get("ipv6") else "",
+        ]).strip(", ")
+        if old or new:
+            print(f"  {C.DIM}old server: {old or '(unknown)'} · "
+                  f"this server: {new or '(unknown)'}{C.R}")
+    for err in plan.errors:
+        print(f"  {C.YEL}{err}{C.R}")
+    for note in plan.notes:
+        print(f"  {C.DIM}{note}{C.R}")
+    width = max([len(str(c.get("domain") or c.get("name") or ""))
+                 for c in plan.changes] + [10])
+    for change in plan.changes:
+        label = str(change.get("domain") or change.get("name") or "")
+        print(f"  {label:<{width}}  {change.get('summary') or ''}")
+        for warning in change.get("warnings") or []:
+            print(f"  {'':<{width}}  {C.YEL}! {warning}{C.R}")
+    for skip in plan.skipped:
+        print(f"  {C.DIM}skip: {skip}{C.R}")
+    if plan.checked and not plan.changes and not plan.skipped and not plan.errors:
+        print(f"  {C.DIM}no DNS changes needed{C.R}")
+
+
+def apply_cloudflare_dns_plan(plan: Optional[CloudflareDnsPlan]) -> bool:
+    if not plan or not plan.changes:
+        return True
+    all_ok = True
+    failed_helpers = set()
+    for change in plan.changes:
+        helper = change.get("helper_name")
+        if change.get("kind") == "service" and helper in failed_helpers:
+            all_ok = False
+            print(f"{C.YEL}DNS: {change.get('name')}: skipped because helper "
+                  f"hostname {helper} could not be created{C.R}")
+            continue
+        try:
+            detail = _cf_apply_change(plan.token, change)
+        except CloudflareError as e:
+            all_ok = False
+            if change.get("kind") == "helper":
+                failed_helpers.add(change.get("name"))
+            report_warning(
+                f"Cloudflare DNS update failed for {change.get('name')}",
+                fields=[("zone", change.get("zone_name")
+                         or change.get("zone_id") or "?"),
+                        ("error", str(e))],
+                fixes=["check the token has Zone:Read + DNS:Edit for this zone",
+                       "fix the record in the Cloudflare dashboard, then re-run "
+                       "the import's DNS step by hand"])
+            continue
+        print(f"{C.GRN}DNS:{C.R} {change.get('name')}: {detail}")
+    return all_ok
+
+
+def _direct_families(info: Dict[str, Any],
+                     target_ips: Dict[str, Optional[str]]) -> List[str]:
+    wanted = {fam for fam, key in (("A", "ipv4"), ("AAAA", "ipv6"))
+              if target_ips.get(key)}
+    web = info.get("web") or []
+    if info.get("missing") or any(r.get("type") == "CNAME" for r in web):
+        return sorted(wanted)
+    present = {r.get("type") for r in web if r.get("type") in ("A", "AAAA")}
+    common = present & wanted
+    # Keep the families the domain already has when the new server supports
+    # them. If none overlap (e.g. old AAAA-only -> new IPv4-only), replace the
+    # family instead of leaving the domain pointing at the old server.
+    return sorted(common) if common else sorted(wanted)
+
+
+def _cname_allowed(info: Dict[str, Any]) -> bool:
+    if not info.get("other"):
+        return True
+    return any(r.get("type") == "CNAME" for r in (info.get("web") or []))
+
+
+def _target_set(plan: CloudflareDnsPlan) -> set:
+    return {ip for ip in (plan.target_ips.get("ipv4"),
+                          plan.target_ips.get("ipv6")) if ip}
+
+
+def _service_change(info: Dict[str, Any], mode: str, target: Optional[str],
+                    target_ips: Dict[str, Optional[str]],
+                    source_note: str = "") -> Optional[Dict[str, Any]]:
+    zone = info["zone"]
+    domain = info["domain"]
+    current = _web_summary(info.get("web") or [])
+    warnings: List[str] = []
+    if source_note:
+        warnings.append(source_note)
+    if mode == "direct":
+        families = _direct_families(info, target_ips)
+        if not families:
+            return None
+        ips = {"A": target_ips.get("ipv4") if "A" in families else None,
+               "AAAA": target_ips.get("ipv6") if "AAAA" in families else None}
+        pieces = []
+        if ips.get("A"):
+            pieces.append(f"A {ips['A']}")
+        if ips.get("AAAA"):
+            pieces.append(f"AAAA {ips['AAAA']}")
+        summary = f"{current} -> {', '.join(pieces)}"
+        if not info.get("missing"):
+            present = {r.get("type") for r in (info.get("web") or [])
+                       if r.get("type") in ("A", "AAAA")}
+            dropped = sorted(present - set(families))
+            if dropped:
+                warnings.append(f"no new-server IP for {', '.join(dropped)}: "
+                                f"existing {', '.join(dropped)} record(s) will be removed")
+        change = {
+            "kind": "service", "mode": "direct", "name": domain,
+            "domain": domain, "zone_id": zone.get("id"),
+            "zone_name": zone.get("name"), "families": families,
+            "ips": {"A": target_ips.get("ipv4"), "AAAA": target_ips.get("ipv6")},
+            "summary": summary, "warnings": warnings,
+        }
+        return change
+    if mode == "cname":
+        if not target:
+            return None
+        change = {
+            "kind": "service", "mode": "cname", "name": domain,
+            "domain": domain, "zone_id": zone.get("id"),
+            "zone_name": zone.get("name"), "target": target,
+            "summary": f"{current} -> CNAME {target}",
+            "warnings": warnings,
+        }
+        return change
+    return None
+
+
+def _helper_base(name: str, zone: Dict[str, Any],
+                 mode: str) -> Dict[str, Any]:
+    return {
+        "kind": "helper", "mode": mode, "name": name, "domain": name,
+        "zone_id": zone.get("id"), "zone_name": zone.get("name"),
+        "warnings": [],
+    }
+
+
+def _helper_change(name: str, target_ips: Dict[str, Optional[str]],
+                   zone: Dict[str, Any]) -> Dict[str, Any]:
+    families = [fam for fam, key in (("A", "ipv4"), ("AAAA", "ipv6"))
+                if target_ips.get(key)]
+    pieces = []
+    if target_ips.get("ipv4"):
+        pieces.append(f"A {target_ips['ipv4']}")
+    if target_ips.get("ipv6"):
+        pieces.append(f"AAAA {target_ips['ipv6']}")
+    change = _helper_base(name, zone, "direct")
+    change.update({
+        "families": families,
+        "ips": {"A": target_ips.get("ipv4"), "AAAA": target_ips.get("ipv6")},
+        "summary": f"create hostname {name}: {', '.join(pieces)} (proxy off)",
+    })
+    return change
+
+
+def _helper_cname_change(name: str, target: str,
+                         zone: Dict[str, Any]) -> Dict[str, Any]:
+    change = _helper_base(name, zone, "cname")
+    change.update({
+        "target": target,
+        "summary": f"create hostname {name}: CNAME {target} "
+                   f"(resolves to the new server)",
+    })
+    return change
+
+
+def _check_target_resolves(name: str, plan_targets: set,
+                           snapshot: CloudflareDnsSnapshot,
+                           cache: Dict[str, set],
+                           external_cache: Dict[str, set]) -> List[str]:
+    got = _resolve_origin_ips(name, snapshot, cache, external_cache)
+    return sorted(got & plan_targets)
+
+
+def _target_name_problem(name: str, domain_set: set,
+                         self_name: Optional[str] = None) -> str:
+    if not _is_dns_name(name):
+        return "  that is not a valid hostname"
+    if self_name and name == _norm_dns_name(self_name):
+        return "  a CNAME cannot point to itself"
+    if name in domain_set:
+        return f"  {name} is one of the domains being imported; that would loop"
+    return ""
+
+
+def _ask_cname_target(domain: str, plan_targets: set,
+                      snapshot: CloudflareDnsSnapshot,
+                      domain_set: set, cache: Dict[str, set],
+                      external_cache: Dict[str, set]) -> Optional[str]:
+    while True:
+        raw = prompt_input(f"Hostname to CNAME {domain} to "
+                           f"(blank to cancel): ").strip()
+        if not raw:
+            return None
+        name = _norm_dns_name(raw)
+        problem = _target_name_problem(name, domain_set, domain)
+        if problem:
+            print(problem)
+            continue
+        if _check_target_resolves(name, plan_targets, snapshot, cache,
+                                  external_cache):
+            return name
+        ips = _resolve_origin_ips(name, snapshot, cache, external_cache)
+        shown = ", ".join(sorted(ips)) or "nothing"
+        print(f"  {name} resolves to {shown}, not the new server "
+              f"({', '.join(sorted(plan_targets))}); pick another")
+
+
+def _ask_new_hostname(domain: str, plan_targets: set,
+                      snapshot: CloudflareDnsSnapshot, domain_set: set,
+                      cache: Dict[str, set], external_cache: Dict[str, set]
+                      ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Returns (target name, helper change or None). A new helper is either
+    A/AAAA pointing at the new server or a CNAME to a name that resolves to it;
+    a name that already resolves to the new server is simply reused."""
+    while True:
+        raw = prompt_input(f"New hostname for the new server to CNAME "
+                           f"{domain} to (blank to cancel): ").strip()
+        if not raw:
+            return None, None
+        name = _norm_dns_name(raw)
+        problem = _target_name_problem(name, domain_set)
+        if problem:
+            print(problem)
+            continue
+        zone = _zone_for_name(name, snapshot.zones)
+        if not zone:
+            print(f"  {name} is not in a zone this Cloudflare token can edit")
+            continue
+        recs = snapshot.records_by_name.get(name, [])
+        web = [r for r in recs if r.get("type") in CLOUDFLARE_DNS_TYPES]
+        if web:
+            if _check_target_resolves(name, plan_targets, snapshot, cache,
+                                      external_cache):
+                print(f"  {name} already points at the new server; using it")
+                return name, None
+            print(f"  {name} already exists ({_web_summary(web)}) and does not "
+                  f"resolve to the new server; choose another name")
+            continue
+        target_ips = {
+            "ipv4": next((ip for ip in plan_targets if ":" not in ip), None),
+            "ipv6": next((ip for ip in plan_targets if ":" in ip), None),
+        }
+        other = [r for r in recs if r.get("type") not in CLOUDFLARE_DNS_TYPES]
+        if other:
+            kinds = ", ".join(sorted({str(r.get("type") or "?") for r in other}))
+            print(f"  {name} already has {kinds} record(s); a CNAME cannot be "
+                  f"added there, so using A/AAAA")
+            return name, _helper_change(name, target_ips, zone)
+        how = interactive_choice(
+            f"How should {name} point at the new server?",
+            f"The imported domains will be CNAME'd to {name}.",
+            [
+                ("a", f"A/AAAA records on {name}",
+                 f"A = {target_ips['ipv4'] or '(none)'}, "
+                 f"AAAA = {target_ips['ipv6'] or '(none)'}; proxy off."),
+                ("cname", "CNAME to another hostname",
+                 "You type a hostname that already resolves to the new server."),
+                ("cancel", "Cancel", ""),
+            ],
+            default_key="a")
+        if how is None or how == "cancel":
+            return None, None
+        if how == "a":
+            return name, _helper_change(name, target_ips, zone)
+        target = _ask_cname_target(name, plan_targets, snapshot, domain_set,
+                                   cache, external_cache)
+        if not target:
+            return None, None
+        return name, _helper_cname_change(name, target, zone)
+
+
+def plan_cloudflare_dns(domains: List[str], source_ips: Any, args: Any,
+                        interactive: bool) -> CloudflareDnsPlan:
+    """Build (and, when interactive, ask for) the full set of DNS changes.
+    Nothing is written here; apply_cloudflare_dns_plan() runs later."""
+    plan = CloudflareDnsPlan()
+    names: List[str] = []
+    seen = set()
+    for raw in domains or []:
+        name = _dns_hostname(raw)
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    if not names:
+        return plan
+    if getattr(args, "no_dns", False):
+        plan.skipped.append("disabled by --no-dns")
+        return plan
+    if sum(1 for x in (getattr(args, "dns_direct", False),
+                       getattr(args, "dns_target", None),
+                       getattr(args, "dns_create_target", None)) if x) > 1:
+        plan.errors.append("choose only one of --dns-direct, --dns-target, "
+                           "--dns-create-target")
+        return plan
+    token, token_source, token_notes = find_cloudflare_token()
+    plan.notes.extend(token_notes)
+    if not token:
+        plan.errors.append("not changed: no Cloudflare API token found (set "
+                           "CLOUDFLARE_API_TOKEN or put it in ~/.cloudflarekey)")
+        return plan
+    plan.token = token
+    plan.token_source = token_source
+    try:
+        snapshot = cloudflare_snapshot(token)
+    except CloudflareError as e:
+        plan.errors.append(f"not changed: {e}")
+        return plan
+    plan.notes.extend(snapshot.notes)
+    if not snapshot.zones:
+        plan.errors.append("not changed: the token cannot see any zones "
+                           "(it needs Zone:Read and DNS:Edit)")
+        return plan
+    plan.checked = True
+    plan.source_ips = {
+        "ipv4": normalize_ip((source_ips or {}).get("ipv4"), 4)
+        if isinstance(source_ips, dict) else None,
+        "ipv6": normalize_ip((source_ips or {}).get("ipv6"), 6)
+        if isinstance(source_ips, dict) else None,
+    }
+    source_set = {ip for ip in (plan.source_ips.get("ipv4"),
+                                plan.source_ips.get("ipv6")) if ip}
+    if not source_set:
+        plan.notes.append("the bundle has no source IP; current DNS records "
+                          "cannot be checked against the old server")
+    infos: List[Dict[str, Any]] = []
+    started_skipped = plan.skipped
+    for name in names:
+        zone = _zone_for_name(name, snapshot.zones)
+        if not zone:
+            started_skipped.append(f"{name}: not under this Cloudflare token")
+            continue
+        all_records = snapshot.records_by_name.get(name, [])
+        web = [r for r in all_records
+               if r.get("type") in CLOUDFLARE_DNS_TYPES]
+        other = [r for r in all_records
+                 if r.get("type") not in CLOUDFLARE_DNS_TYPES]
+        if any(r.get("type") == "CNAME"
+               and _norm_dns_name(r.get("content")).endswith(".cfargotunnel.com")
+               for r in web):
+            started_skipped.append(f"{name}: Cloudflare Tunnel CNAME; left unchanged")
+            continue
+        infos.append({
+            "domain": name, "zone": zone, "web": web, "other": other,
+            "missing": not web,
+        })
+    if not infos:
+        if snapshot.notes:
+            # Every candidate domain was skipped before we could look at its
+            # records; do not end with a misleading "no DNS changes needed".
+            plan.errors.extend(snapshot.notes)
+            plan.notes = [n for n in plan.notes if n not in snapshot.notes]
+        return plan
+
+    target4 = normalize_ip(getattr(args, "dns_ipv4", None), 4)
+    target6 = normalize_ip(getattr(args, "dns_ipv6", None), 6)
+    if getattr(args, "dns_ipv4", None) and not target4:
+        plan.notes.append(f"ignoring invalid --dns-ipv4: {getattr(args, 'dns_ipv4')}")
+    if getattr(args, "dns_ipv6", None) and not target6:
+        plan.notes.append(f"ignoring invalid --dns-ipv6: {getattr(args, 'dns_ipv6')}")
+    target4, target6, ip_notes = detect_public_ips(target4, target6)
+    plan.notes.extend(ip_notes)
+    plan.target_ips = {"ipv4": target4, "ipv6": target6}
+    plan_targets = _target_set(plan)
+    if not plan_targets:
+        plan.errors.append("not changed: could not detect this server's public "
+                           "IP; pass --dns-ipv4 and/or --dns-ipv6, or --no-dns")
+        return plan
+
+    cache: Dict[str, set] = {}
+    external_cache: Dict[str, set] = {}
+    for info in infos:
+        info["match"] = (None if info["missing"] else
+                         _records_match_source(info["web"],
+                                               plan.source_ips.get("ipv4"),
+                                               plan.source_ips.get("ipv6"),
+                                               snapshot, cache, external_cache))
+        info["verify_note"] = ""
+        if not info["missing"] and info["match"] is False:
+            info["verify_note"] = ("currently does not point at the old server"
+                                   + (f" (bundle IP "
+                                      f"{plan.source_ips.get('ipv4') or plan.source_ips.get('ipv6')})"
+                                      if source_set else ""))
+        elif not info["missing"] and info["match"] is None and source_set:
+            info["verify_note"] = "could not verify the current record against the old server"
+
+    explicit_mode = None
+    explicit_target = None
+    if getattr(args, "dns_direct", False):
+        explicit_mode = "direct"
+    elif getattr(args, "dns_target", None):
+        explicit_mode = "target"
+        explicit_target = _norm_dns_name(getattr(args, "dns_target"))
+    elif getattr(args, "dns_create_target", None):
+        explicit_mode = "create-target"
+        explicit_target = _norm_dns_name(getattr(args, "dns_create_target"))
+
+    domain_set = set(names)
+    if explicit_mode in ("target", "create-target"):
+        if not _is_dns_name(explicit_target or ""):
+            plan.errors.append(f"not changed: invalid DNS target "
+                               f"{explicit_target!r}")
+            return plan
+        if explicit_target in domain_set:
+            plan.errors.append(f"not changed: DNS target {explicit_target} is one "
+                               f"of the imported domains (CNAME loop)")
+            return plan
+
+    if explicit_mode == "target":
+        if not _check_target_resolves(explicit_target, plan_targets, snapshot,
+                                      cache, external_cache):
+            plan.errors.append(f"not changed: --dns-target {explicit_target} does "
+                               f"not resolve to the new server IP(s) "
+                               f"({', '.join(sorted(plan_targets))})")
+            return plan
+    if explicit_mode == "create-target":
+        zone = _zone_for_name(explicit_target, snapshot.zones)
+        if not zone:
+            plan.errors.append(f"not changed: {explicit_target} is not in a zone "
+                               f"this token can edit")
+            return plan
+
+    # Candidates are only needed when a CNAME choice can actually be offered.
+    need_candidates = (interactive and explicit_mode is None) or (
+        explicit_mode is None and any(
+            any(r.get("type") == "CNAME" for r in (i.get("web") or []))
+            for i in infos))
+    candidates = (_find_target_candidates(snapshot, sorted(plan_targets),
+                                          domain_set)
+                  if need_candidates else [])
+
+    pending_helpers: Dict[str, Dict[str, Any]] = {}
+    service_changes: List[Dict[str, Any]] = []
+    skipped_changes: List[str] = []
+
+    def _helper_usable(name: str) -> List[str]:
+        return _check_target_resolves(name, plan_targets, snapshot, cache,
+                                      external_cache)
+
+    def _add_helper(name: str) -> Optional[Dict[str, Any]]:
+        zone = _zone_for_name(name, snapshot.zones)
+        if not zone:
+            return None
+        if name in pending_helpers:
+            return pending_helpers[name]
+        change = _helper_change(name, plan.target_ips, zone)
+        pending_helpers[name] = change
+        return change
+
+    def _queue_service(info: Dict[str, Any], mode: str,
+                       target: Optional[str] = None,
+                       helper: Optional[Dict[str, Any]] = None
+                       ) -> Optional[Dict[str, Any]]:
+        ch = _service_change(info, mode, target, plan.target_ips,
+                             info.get("verify_note") or "")
+        if ch is None:
+            return None
+        if helper is not None:
+            ch["helper_name"] = helper["name"]
+        service_changes.append(ch)
+        return ch
+
+    def _apply_explicit() -> None:
+        assert explicit_mode is not None
+        helper = None
+        if explicit_mode == "create-target":
+            assert explicit_target
+            recs = snapshot.records_by_name.get(explicit_target, [])
+            web = [r for r in recs if r.get("type") in CLOUDFLARE_DNS_TYPES]
+            if web:
+                if not _helper_usable(explicit_target):
+                    plan.errors.append(
+                        f"not changed: --dns-create-target {explicit_target} "
+                        f"already exists ({_web_summary(web)}) and does not "
+                        f"resolve to the new server")
+                    return
+            else:
+                helper = _add_helper(explicit_target)
+                if helper is None:
+                    plan.errors.append(
+                        f"not changed: cannot create {explicit_target} in an "
+                        f"editable zone")
+                    return
+        for info in infos:
+            domain = info["domain"]
+            if explicit_mode == "direct":
+                if _queue_service(info, "direct") is None:
+                    skipped_changes.append(
+                        f"{domain}: no new-server IP matches its existing "
+                        f"record type(s)")
+                continue
+            if not _cname_allowed(info):
+                skipped_changes.append(
+                    f"{domain}: cannot switch to CNAME while other records "
+                    f"exist at this name")
+                continue
+            if _queue_service(info, "cname", explicit_target, helper) is None:
+                skipped_changes.append(f"{domain}: cannot build a CNAME change")
+
+    if explicit_mode is not None:
+        _apply_explicit()
+
+    elif not interactive:
+        for info in infos:
+            domain = info["domain"]
+            if info["missing"]:
+                if _queue_service(info, "direct") is None:
+                    skipped_changes.append(
+                        f"{domain}: no target IP for the new record type(s)")
+                continue
+            if any(r.get("type") == "CNAME" for r in info["web"]):
+                cands = sorted(
+                    (c for c in candidates
+                     if c.get("zone_id") == info["zone"]["id"]),
+                    key=lambda c: c["name"])
+                if not cands:
+                    cands = sorted(candidates, key=lambda c: c["name"])
+                if cands:
+                    target = cands[0]["name"]
+                    _queue_service(info, "cname", target)
+                    if len(cands) > 1:
+                        plan.notes.append(
+                            f"{domain}: {len(cands)} hostnames resolve to the new "
+                            f"server; using {target} (run without --yes to choose)")
+                else:
+                    if _queue_service(info, "direct") is None:
+                        skipped_changes.append(f"{domain}: no usable target IP")
+                continue
+            if _queue_service(info, "direct") is None:
+                skipped_changes.append(f"{domain}: no usable target IP")
+
+    else:
+        # Everything below is asked before the file import starts.
+        pending = list(infos)
+        mismatched = [i for i in pending if i.get("match") is False]
+        if mismatched:
+            label = ", ".join(i["domain"] for i in mismatched)
+            if not confirm(f"These domains currently do not point at the old "
+                           f"server: {label}. Update their DNS anyway?",
+                           default=True):
+                for i in mismatched:
+                    plan.skipped.append(f"{i['domain']}: skipped by user "
+                                        f"(does not point at the old server)")
+                pending = [i for i in pending if i.get("match") is not False]
+        missing = [i for i in pending if i["missing"]]
+        if missing:
+            label = ", ".join(i["domain"] for i in missing)
+            if not confirm(f"No DNS record exists for: {label}. Create one "
+                           f"pointing at the new server?", default=True):
+                for i in missing:
+                    plan.skipped.append(f"{i['domain']}: skipped by user "
+                                        f"(no DNS record created)")
+                pending = [i for i in pending if not i["missing"]]
+        for info in pending:
+            domain = info["domain"]
+            direct = _direct_families(info, plan.target_ips)
+            can_cname = _cname_allowed(info)
+            cands = []
+            if can_cname:
+                zone_id = info["zone"].get("id")
+                cands = sorted(candidates, key=lambda c: (
+                    0 if c.get("zone_id") == zone_id else 1,
+                    c["name"]))
+            shown_cands = cands[:15]
+            options: List[Tuple[str, str, str]] = []
+            if direct:
+                options.append((
+                    "direct",
+                    "Point directly at the new server (A/AAAA records)",
+                    f"A = {plan.target_ips.get('ipv4') or '(none)'}, "
+                    f"AAAA = {plan.target_ips.get('ipv6') or '(none)'}; "
+                    f"existing proxy/TTL settings are kept for records that "
+                    f"already exist."))
+            for cand in shown_cands:
+                options.append((
+                    "cname:" + cand["name"],
+                    f"CNAME to {cand['name']}",
+                    f"{cand.get('detail') or ''} (resolves to the new server)"))
+            if can_cname:
+                options.append((
+                    "cname-typed",
+                    "CNAME to a hostname I type",
+                    "The hostname must already resolve to the new server."))
+                options.append((
+                    "create-target",
+                    "Create a new hostname for the new server, then CNAME to it",
+                    "I will ask for the name and how it reaches the new server "
+                    "(A/AAAA records, or a CNAME to a name that resolves there)."))
+            options.append(("skip", "Leave this domain's DNS unchanged", ""))
+            default_key = "direct" if direct else (
+                "cname:" + shown_cands[0]["name"] if shown_cands else "skip")
+            if (any(r.get("type") == "CNAME" for r in info["web"])
+                    and shown_cands):
+                default_key = "cname:" + shown_cands[0]["name"]
+            explain = (f"zone: {info['zone'].get('name') or '?'}\n"
+                       f"current: {_web_summary(info['web'])}")
+            new_bits = ", ".join([
+                f"IPv4 {plan.target_ips.get('ipv4')}" if plan.target_ips.get("ipv4") else "",
+                f"IPv6 {plan.target_ips.get('ipv6')}" if plan.target_ips.get("ipv6") else "",
+            ]).strip(", ")
+            if new_bits:
+                explain += f"\nnew server: {new_bits}"
+            notes = [info["verify_note"]] if info.get("verify_note") else []
+            if len(cands) > len(shown_cands):
+                notes.append(f"showing the first {len(shown_cands)} of "
+                             f"{len(cands)} hostnames that resolve to the new server")
+            choice = interactive_choice(f"DNS for {domain}", explain, options,
+                                        default_key=default_key,
+                                        notes=tuple(notes))
+            if choice is None or choice == "skip":
+                if choice is None:
+                    plan.skipped.append(f"{domain}: DNS was not chosen "
+                                        f"(no interactive answer)")
+                else:
+                    plan.skipped.append(f"{domain}: skipped by user")
+                continue
+            helper = None
+            target = None
+            if choice == "direct":
+                pass
+            elif choice.startswith("cname:"):
+                target = choice[len("cname:"):]
+            elif choice == "cname-typed":
+                target = _ask_cname_target(domain, plan_targets, snapshot,
+                                           domain_set, cache, external_cache)
+                if not target:
+                    plan.skipped.append(f"{domain}: skipped (no CNAME target)")
+                    continue
+            elif choice == "create-target":
+                target, helper = _ask_new_hostname(
+                    domain, plan_targets, snapshot, domain_set, cache,
+                    external_cache)
+                if not target:
+                    plan.skipped.append(f"{domain}: skipped (no new hostname)")
+                    continue
+                if helper is not None:
+                    pending_helpers[helper["name"]] = helper
+            else:
+                plan.skipped.append(f"{domain}: skipped (unknown choice)")
+                continue
+            if choice == "direct":
+                if _queue_service(info, "direct") is None:
+                    plan.skipped.append(f"{domain}: no target IP for its "
+                                        f"existing record type(s)")
+            else:
+                if _queue_service(
+                        info, "cname", target,
+                        helper if choice == "create-target" else None) is None:
+                    plan.skipped.append(f"{domain}: cannot build a CNAME change")
+
+    # Only create a helper hostname that an actual service change uses.
+    for name in list(pending_helpers):
+        if not any(c.get("helper_name") == name for c in service_changes):
+            pending_helpers.pop(name, None)
+    plan.changes = list(pending_helpers.values()) + service_changes
+    plan.skipped.extend(skipped_changes)
+    return plan
+
+
+# =============================================================================
 # EXPORT / IMPORT  (carry one app to another VPS as one file)
 # =============================================================================
 
@@ -5774,14 +7157,7 @@ def path_fingerprint(path: str, mode: str) -> Optional[str]:
         return None
     if os.path.isdir(path):
         return dir_fingerprint(path, mode)
-    if not os.path.isfile(path):
-        return None
-    if mode == "size":
-        try:
-            return f"1 file {os.path.getsize(path)}"
-        except OSError:
-            return None
-    return file_sha256(path)
+    return _file_fingerprint(path, mode)
 
 
 def file_sha256(path: str) -> Optional[str]:
@@ -5833,6 +7209,14 @@ def validate_manifest(m: Any) -> List[str]:
                         f"{BUNDLE_FINGERPRINT} fingerprint")
     if not m.get("app"):
         problems.append("manifest has no app name")
+    domains = m.get("domains")
+    if domains is not None and (
+            not isinstance(domains, list)
+            or not all(isinstance(d, str) and d.strip() for d in domains)):
+        problems.append("manifest domains must be a list of non-empty strings")
+    source_ips = m.get("source_ips")
+    if source_ips is not None and not isinstance(source_ips, dict):
+        problems.append("manifest source_ips must be an object")
     cf = m.get("compose_file")
     if not cf or not is_safe_rel(str(cf)):
         problems.append(f"manifest compose_file is missing or unsafe: {cf!r}")
@@ -5974,40 +7358,35 @@ def bundle_targets(m: Dict[str, Any], name: str, service_root: str,
             n += 1
         dsts[rel] = candidate
 
+    def assign_entry(rel: str, container: Any, fallback: str) -> None:
+        if not rel:
+            return
+        if layout >= 2:
+            parts = [p for p in rel.replace("\\", "/").split("/") if p]
+            if len(parts) >= 3 and parts[0] == "data":
+                assign(rel, os.path.join(
+                    data_root, name, _bundle_ctr_name(m, name, parts[1]),
+                    *parts[2:]))
+                return
+        assign(rel, os.path.join(
+            data_root, name, _bundle_ctr_name(m, name, container),
+            _arcsafe(fallback)))
+
     for c in m.get("containers") or []:
+        ctr = c.get("name") or c.get("service")
         for b in c.get("binds") or []:
             rel = str(b.get("bundle") or "")
             if not rel:
                 continue
             if _bundle_bind_special(m, b):
                 continue
-            if layout >= 2:
-                parts = [p for p in rel.replace("\\", "/").split("/") if p]
-                if len(parts) >= 3 and parts[0] == "data":
-                    assign(rel, os.path.join(data_root, name,
-                                             _bundle_ctr_name(m, name, parts[1]),
-                                             *parts[2:]))
-                    continue
             base = os.path.basename((b.get("orig") or "").rstrip("/")) or "data"
-            assign(rel, os.path.join(data_root, name,
-                                     _bundle_ctr_name(m, name,
-                                                      c.get("name") or c.get("service")),
-                                     _arcsafe(base)))
+            assign_entry(rel, ctr, base)
         for v in c.get("volumes") or []:
             rel = str(v.get("bundle") or "")
             if not rel:
                 continue
-            if layout >= 2:
-                parts = [p for p in rel.replace("\\", "/").split("/") if p]
-                if len(parts) >= 3 and parts[0] == "data":
-                    assign(rel, os.path.join(data_root, name,
-                                             _bundle_ctr_name(m, name, parts[1]),
-                                             *parts[2:]))
-                    continue
-            assign(rel, os.path.join(data_root, name,
-                                     _bundle_ctr_name(m, name,
-                                                      c.get("name") or c.get("service")),
-                                     _arcsafe(v.get("name") or "vol")))
+            assign_entry(rel, ctr, v.get("name") or "vol")
     return svc, dsts
 
 
@@ -6159,6 +7538,13 @@ def cmd_export(args, ctx, apps):
     vols: List[Tuple[ContainerInfo, str, str, Optional[str]]] = []
     skipped: List[Dict[str, str]] = []
 
+    def _discard_partial() -> None:
+        if os.path.exists(bundle):
+            try:
+                os.unlink(bundle)
+            except OSError:
+                pass
+
     def _skip(kind: str, ci: ContainerInfo, source: str, target: str,
               reason: str) -> None:
         skipped.append({"kind": kind,
@@ -6174,18 +7560,23 @@ def cmd_export(args, ctx, apps):
                 return str(entry.get("source") or "") or None
         return None
 
+    def _collect_bind(ci: ContainerInfo, host: str, target: str,
+                      rw: bool, label: str) -> bool:
+        reason = bind_skip_reason(host, target, rw)
+        if reason:
+            _skip("bind", ci, host, target, reason)
+            return False
+        if not os.path.exists(host):
+            _skip("bind", ci, host, target, "source path is missing")
+            eprint(f"{C.YEL}skip missing mount {host} ({label}){C.R}")
+            return False
+        binds.append((ci, host, target))
+        return True
+
     for ci in app.containers:
         for host, target in ci.bind_mounts:
             rw = bool(ci.bind_rw.get(host, True))
-            reason = bind_skip_reason(host, target, rw)
-            if reason:
-                _skip("bind", ci, host, target, reason)
-                continue
-            if not os.path.exists(host):
-                _skip("bind", ci, host, target, "source path is missing")
-                eprint(f"{C.YEL}skip missing mount {host} ({ci.name}){C.R}")
-                continue
-            binds.append((ci, host, target))
+            _collect_bind(ci, host, target, rw, ci.name)
         for vol, target in ci.named_volumes:
             vols.append((ci, vol, target, _volume_key(ci.service, target)))
 
@@ -6213,16 +7604,7 @@ def cmd_export(args, ctx, apps):
                 if host and not os.path.isabs(host):
                     host = os.path.abspath(os.path.join(app.service_root or ".", host))
                 rw = not bool(entry.get("read_only"))
-                reason = bind_skip_reason(host, target, rw)
-                if reason:
-                    _skip("bind", ci, host, target, reason)
-                    continue
-                if not os.path.exists(host):
-                    _skip("bind", ci, host, target, "source path is missing")
-                    eprint(f"{C.YEL}skip missing mount {host} ({svc}){C.R}")
-                    continue
-                binds.append((ci, host, target))
-                found = True
+                found = _collect_bind(ci, host, target, rw, svc) or found
             elif typ == "volume":
                 key = str(entry.get("source") or "") or None
                 eff = str(((app.compose_volumes.get(key or "") or {}).get("name"))
@@ -6310,6 +7692,20 @@ def cmd_export(args, ctx, apps):
             print(f"  … and {len(skipped) - 8} more")
     print(f"caddy:    {', '.join(app.caddy_site_files) or '(none found)'}")
     print(f"bundle:   {bundle}")
+    if getattr(args, "no_source_ip", False):
+        src4 = normalize_ip(getattr(args, "source_ipv4", None), 4)
+        src6 = normalize_ip(getattr(args, "source_ipv6", None), 6)
+        src_notes = ([] if (src4 or src6)
+                     else ["source IP recording skipped (--no-source-ip)"])
+    else:
+        src4, src6, src_notes = detect_public_ips(
+            getattr(args, "source_ipv4", None),
+            getattr(args, "source_ipv6", None))
+    source_bits = ([f"IPv4 {src4}"] if src4 else []) + \
+                  ([f"IPv6 {src6}"] if src6 else [])
+    print(f"source IP: {', '.join(source_bits) if source_bits else '(not detected)'}")
+    for note in src_notes:
+        print(f"  {C.DIM}{note}{C.R}")
     if args.dry_run:
         print(f"{C.DIM}DRY RUN: would stage, verify ({verify}) and write the bundle. "
               f"The source is not touched.{C.R}")
@@ -6456,6 +7852,7 @@ def cmd_export(args, ctx, apps):
             "special_binds": "data-only",
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "host": socket.gethostname(),
+            "source_ips": {"ipv4": src4, "ipv6": src6},
             "app": app.name,
             "domains": list(app.domains),
             "service_root": app.service_root,
@@ -6499,11 +7896,7 @@ def cmd_export(args, ctx, apps):
     except ToolError as e:
         report_problem(e.title, fields=e.fields, cause=e.cause,
                        fixes=e.fixes, notes=e.notes)
-        if os.path.exists(bundle):
-            try:
-                os.unlink(bundle)
-            except OSError:
-                pass
+        _discard_partial()
         return 1
     except Exception as e:  # noqa: BLE001
         report_problem(
@@ -6512,11 +7905,7 @@ def cmd_export(args, ctx, apps):
             cause="an unexpected error; the half-written bundle was removed",
             fixes=[f"{PROG} export {app.name} -o {shq(out_dir)} --verify=size",
                    "re-run with --stop if the app is being written to"])
-        if os.path.exists(bundle):
-            try:
-                os.unlink(bundle)
-            except OSError:
-                pass
+        _discard_partial()
         return 1
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -6787,16 +8176,23 @@ def cmd_import(args, ctx, apps):
                    f"ls -la {shq(svc_dst)}",
                    "never merge two apps into one directory"])
         return 1
+    dns_plan = plan_cloudflare_dns(
+        m.get("domains") or [], m.get("source_ips") or {}, args,
+        interactive=is_tty() and not args.yes and not args.dry_run)
+    _print_cloudflare_plan(dns_plan)
     if args.dry_run:
         print(f"{C.DIM}DRY RUN: would extract, verify ({m.get('verify') or 'hash'}), "
               f"rewrite paths and place the files. Nothing was written.{C.R}")
         return 0
-    if not confirm(f"Import {name} here?", default=True, yes=args.yes):
+    ask = f"Import {name} here?"
+    if dns_plan.changes:
+        ask = f"Import {name} here and apply the Cloudflare DNS changes above?"
+    if not confirm(ask, default=True, yes=args.yes):
         print(f"{C.YEL}aborted: nothing was imported "
               f"(pass --yes for non-interactive){C.R}")
         return 0
 
-    sites = _caddy_sites_dir(ctx, create=True)
+    _caddy_sites_dir(ctx, create=True)
     parent = data_root if os.path.isdir(data_root) else None
     try:
         tmp = tempfile.mkdtemp(prefix=".inv_import_", dir=parent)
@@ -6904,7 +8300,9 @@ def cmd_import(args, ctx, apps):
                 new = text
                 for old in sorted(rw, key=len, reverse=True):
                     new = new.replace(old, rw[old])
-                if new != text and not write_file_confirm(p, new, args.yes, False):
+                # The one confirmation above covers every file this import
+                # rewrites: no per-file prompts once the user said go.
+                if new != text and not write_file_confirm(p, new, True, False):
                     notes.append(f"declined: {p} still has the old absolute paths")
 
         compose_dst = os.path.join(svc_dst, m.get("compose_file") or "compose.yml")
@@ -6918,7 +8316,7 @@ def cmd_import(args, ctx, apps):
                         continue
                     if not edit_compose_bindmount(
                             compose_dst, c.get("service") or "", v.get("target") or "",
-                            v.get("name") or "", dst, yes=args.yes, dry_run=False,
+                            v.get("name") or "", dst, yes=True, dry_run=False,
                             vol_key=v.get("key"), project=m.get("app") or name):
                         raise ToolError(
                             f"cannot rewrite volume '{v.get('name')}' in the restored compose",
@@ -6935,7 +8333,7 @@ def cmd_import(args, ctx, apps):
         if name != m["app"] and os.path.isfile(compose_dst):
             print(f"renaming {m['app']}_* -> {name}_* ...")
             rename_service_and_caddy(svc_dst, m["app"], name,
-                                     yes=args.yes, dry_run=False,
+                                     yes=True, dry_run=False,
                                      caddy_files=[])
             renamed = True
 
@@ -6962,7 +8360,7 @@ def cmd_import(args, ctx, apps):
             if os.path.exists(dst):
                 bak = backup_file(dst)
                 site_backups.append((dst, bak))
-                if not write_file_confirm(dst, text, args.yes, False):
+                if not write_file_confirm(dst, text, True, False):
                     notes.append(f"declined: existing caddy site {dst} was left unchanged")
                     continue
             else:
@@ -7032,9 +8430,14 @@ def cmd_import(args, ctx, apps):
                        "the files are in place; nothing was deleted"],
                 notes=["fix the app error, then start it again"])
     else:
-        print(f"\nnext:")
+        print("\nnext:")
         print(f"  cd {svc_dst} && docker compose up -d")
+    dns_ok = apply_cloudflare_dns_plan(dns_plan)
     print(f"  {caddy_reload_hint()}")
+    if not dns_ok:
+        print(f"{C.YEL}imported {name}, but the Cloudflare DNS changes had "
+              f"errors — see above{C.R}")
+        return 1
     return 0
 
 
@@ -7361,6 +8764,12 @@ EXPORT / IMPORT (across hosts)
                          lists the bundles it found and lets you pick one.
                          Data lands in /opt/dockdata/<app>/<container>/<dir>
                          and the compose paths are rewritten to match
+                         Domains are re-pointed on Cloudflare when an API
+                         token is available (DNS:Edit + Zone:Read):
+                           $CLOUDFLARE_API_TOKEN, or a chmod 600
+                           ~/.cloudflarekey holding the token
+                         Every DNS question is asked before the import starts;
+                         --no-dns leaves DNS unchanged, --dry-run shows the plan.
 
 HOW TO READ THE OUTPUT
   problem cards say exactly what was tried, what happened, the likely cause,
@@ -7389,8 +8798,13 @@ def build_parser():
   fix      Guided repair loop (preview first): named volumes -> normal folders,
            missing shared network, non-standard paths, SQLite location.
   move     Put one app (compose folder + data) in the standard layout.
-  import   Import a bundle made by export (pick one from a folder or a list).
-  export   Pack one app (compose + data + caddy) into one .tar.gz for another host.
+  export   Pack one app (compose + data + caddy) into one .tar.gz for another
+           host; records this VPS's public IPv4/IPv6 for the DNS check.
+  import   Import a bundle made by export (pick one from a folder or a list)
+           and optionally re-point its domains at the new VPS through
+           Cloudflare (API token from CLOUDFLARE_API_TOKEN or ~/.cloudflarekey;
+           --no-dns opts out; --dns-target/--dns-create-target/--dns-direct
+           choose the record strategy).
   migrate-vol  Copy a named Docker volume into a bind-mount folder, verify it,
                switch compose, keep the old volume as a backup. migrate-db is an alias.
   unmigrate    Undo a migrate-vol; the old volume is used again.
@@ -7489,6 +8903,14 @@ GLOBAL FLAGS
                    help="how the copy is proven equal (default: hash)")
     p.add_argument("--with-git", dest="with_git", action="store_true",
                    help="include .git/ (default: excluded; tokens may live in .git/config)")
+    p.add_argument("--source-ipv4", dest="source_ipv4", default=None,
+                   help="public IPv4 of this VPS to record in the bundle "
+                        "(default: detect)")
+    p.add_argument("--source-ipv6", dest="source_ipv6", default=None,
+                   help="public IPv6 of this VPS to record in the bundle "
+                        "(default: detect)")
+    p.add_argument("--no-source-ip", dest="no_source_ip", action="store_true",
+                   help="do not detect/record this VPS's public IP in the bundle")
 
     p = sp.add_parser("import", help="import a bundle into the standard layout")
     p.add_argument("bundle", nargs="?", default=None,
@@ -7500,6 +8922,24 @@ GLOBAL FLAGS
     p.add_argument("--data-root", dest="data_root", default=None,
                    help=f"default: {STD_DATA_ROOT}")
     p.add_argument("--start", action="store_true", help="run docker compose up -d after restoring")
+    p.add_argument("--no-dns", dest="no_dns", action="store_true",
+                   help="do not change Cloudflare DNS records during the import")
+    p.add_argument("--dns-ipv4", dest="dns_ipv4", default=None,
+                   help="public IPv4 of this (new) VPS (default: detect)")
+    p.add_argument("--dns-ipv6", dest="dns_ipv6", default=None,
+                   help="public IPv6 of this (new) VPS (default: detect)")
+    dns_mode = p.add_mutually_exclusive_group()
+    dns_mode.add_argument("--dns-direct", dest="dns_direct", action="store_true",
+                          help="point the imported domains directly at this VPS "
+                               "(A/AAAA records)")
+    dns_mode.add_argument("--dns-target", dest="dns_target", default=None,
+                          metavar="HOSTNAME",
+                          help="CNAME the imported domains to this existing "
+                               "hostname (it must resolve to this VPS)")
+    dns_mode.add_argument("--dns-create-target", dest="dns_create_target",
+                          default=None, metavar="HOSTNAME",
+                          help="create HOSTNAME (A/AAAA to this VPS) and CNAME "
+                               "the imported domains to it")
 
     for name in ("migrate-vol", "migrate-db"):
         p = sp.add_parser(name, help="move a named volume into a bind mount (verified, reversible)")
@@ -7674,7 +9114,7 @@ def main():
             fields=[("command", cmd),
                     ("error", f"{type(e).__name__}: {e}")],
             cause="an unhandled error; no further steps were attempted",
-            fixes=[f"re-run with --debug to see the traceback",
+            fixes=["re-run with --debug to see the traceback",
                    f"{PROG} doctor   # is the environment healthy?"],
             notes=["check whether any file was partially written"])
         rc = 1

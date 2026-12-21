@@ -10,9 +10,7 @@ runner records the exact CLI argv. The actual CLI runner is exercised only with
 `search`, which needs no daemon.
 """
 import asyncio
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import shutil
@@ -233,6 +231,9 @@ def test_pure():
     argv = tui.build_import_cmd("/b.tar.gz", "shop2", True, True)
     check("import argv", argv[1] == "/b.tar.gz" and "--rename" in argv
           and "--start" in argv and "--yes" in argv, argv)
+    check("import updates DNS by default", "--no-dns" not in argv, argv)
+    argv = tui.build_import_cmd("/b.tar.gz", None, False, True, dns=False)
+    check("import DNS opt-out", "--no-dns" in argv and "--yes" in argv, argv)
     argv = tui.build_fix_cmd("shop", False)
     check("fix preview", argv[:2] == ["fix", "--fix-all"] and "--dry-run" in argv, argv)
     argv = tui.build_palette_cmd("doctor", "--app shop --yes", True, apply=False)
@@ -425,6 +426,19 @@ async def test_import_flows(tmpdir):
         await click(pilot, app, "#ok")
         check("import apply run", await wait_for(pilot, lambda: bool(runner.calls)))
         check("import apply yes", "--yes" in runner.calls[-1], runner.calls[-1])
+
+        runner.calls.clear()
+        app.action_import_()
+        await wait_for(pilot, lambda: isinstance(app.screen, tui.ImportScreen))
+        await wait_for(pilot, lambda: _has(app.screen, "#bundle"))
+        app.screen.query_one("#bundle", tui.Input).value = bundle
+        check("import DNS checkbox defaults on",
+              app.screen.query_one("#dns", tui.Checkbox).value is True)
+        app.screen.query_one("#dns", tui.Checkbox).value = False
+        await click(pilot, app, "#dry")
+        check("import preview can skip DNS",
+              await wait_for(pilot, lambda: bool(runner.calls))
+              and "--no-dns" in runner.calls[-1], runner.calls[-1])
 
 
 async def test_modal_safety():
@@ -901,6 +915,116 @@ async def test_large_inventory_speed():
               "1 ✘" in plain and "40 ⚠" in plain, plain)
 
 
+def test_snapshot_cache_roundtrip():
+    print("cache: snapshot round-trip and git credential redaction")
+    tmp = mkdtemp()
+    try:
+        path = os.path.join(tmp, "snapshot.json")
+        scope = {"config_path": "cfg", "caddy_root": "/caddy",
+                 "extra_roots": [], "data_root": "/data",
+                 "services_dirs": ["/srv"]}
+        cached = snap()
+        cached.apps[0].git["remote"] = "https://token@example.com/org/shop.git"
+        check("snapshot cache writes", tui.write_snapshot_cache(path, cached, scope))
+        raw = open(path, encoding="utf-8").read()
+        check("snapshot cache redacts git credentials", "token@" not in raw)
+        loaded = tui.read_snapshot_cache(path, scope)
+        check("snapshot cache reads", loaded is not None)
+        if loaded:
+            check("snapshot cache keeps apps and containers",
+                  [a.name for a in loaded.apps] == ["shop", "api", "blog"]
+                  and loaded.apps[0].containers[0].named_volumes
+                  == [("shop_pg", "/var/lib/postgresql/data")],
+                  [a.name for a in loaded.apps])
+            check("snapshot cache keeps issues and indexes",
+                  len(loaded.issues) == 3 and loaded.total_err == 1
+                  and loaded.issue_counts.get("shop") == (1, 1),
+                  (len(loaded.issues), loaded.total_err))
+            check("snapshot cache keeps volumes and network info",
+                  loaded.volumes[0]["volume"] == "shop_pg"
+                  and [n.name for n in loaded.ctx["network_infos"]]
+                  == ["bridge", "proxy", "backend"], loaded.ctx)
+        check("snapshot cache rejects a different scope",
+              tui.read_snapshot_cache(path, {**scope, "caddy_root": "/other"})
+              is None)
+        check("snapshot cache file is private",
+              os.stat(path).st_mode & 0o777 == 0o600,
+              oct(os.stat(path).st_mode & 0o777))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def test_cached_snapshot_startup():
+    print("app: cached inventory shows immediately while the refresh runs")
+    def one(name: str, loaded_at: float) -> "tui.Snapshot":
+        app = core.AppInfo(name=name, state="RUNNING",
+                           service_root=f"/opt/docker/{name}")
+        return tui.Snapshot(
+            apps=[app], issues=[], volumes=[],
+            ctx={"docker_health": {"ok": True, "server": "24.0.7",
+                                   "compose": "2.24.5"},
+                 "docker_nets": [], "caddy_nets": [],
+                 "caddyfile": "/caddy/Caddyfile", "network_infos": [],
+                 "services_roots": ["/opt/docker"]},
+            loaded_at=loaded_at)
+
+    cached = one("cached", time.time())
+    fresh = one("fresh", time.time())
+    tmp = mkdtemp()
+    path = os.path.join(tmp, "snapshot.json")
+    cfg_path = os.path.join(TMPROOT, "cache-scope-config.json")
+    helper = tui.InventoryApp(
+        loader=lambda c, e, g: cached, runner=FakeRunner(),
+        config=dict(core.CONFIG_DEFAULTS), config_path=cfg_path,
+        no_audit=True, snapshot_cache=path)
+    scope = helper._snapshot_scope()
+    check("startup cache fixture writes",
+          tui.write_snapshot_cache(path, cached, scope))
+
+    def slow_loader(c, e, g):
+        time.sleep(1.5)
+        return fresh
+
+    app = tui.InventoryApp(
+        loader=slow_loader, runner=FakeRunner(),
+        config=dict(core.CONFIG_DEFAULTS), config_path=cfg_path,
+        no_audit=True, snapshot_cache=path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        started = time.perf_counter()
+        shown = await wait_for(pilot, lambda: app.snapshot is not None,
+                               timeout=0.9)
+        took = time.perf_counter() - started
+        check("cached inventory appears before the slow refresh",
+              shown and took < 0.9, f"{took:.2f}s")
+        if shown:
+            names = [a.name for a in app.snapshot.apps]
+            check("first snapshot is the cached one", names == ["cached"], names)
+            check("cached snapshot is marked stale", app.stale is True,
+                  app.stale)
+        replaced = await wait_for(
+            pilot,
+            lambda: app.snapshot is not None and app.snapshot.apps
+            and app.snapshot.apps[0].name == "fresh",
+            timeout=3.5)
+        check("fresh refresh replaces the cached snapshot", replaced,
+              [a.name for a in (app.snapshot.apps if app.snapshot else [])])
+        resaved = await wait_for(
+            pilot,
+            lambda: (lambda cached_now: bool(
+                cached_now and cached_now.apps
+                and cached_now.apps[0].name == "fresh"))(
+                    tui.read_snapshot_cache(path, scope)),
+            timeout=2.5)
+        check("fresh inventory is cached for the next start", resaved)
+
+    plain = tui.InventoryApp(
+        loader=lambda c, e, g: cached, runner=FakeRunner(),
+        config=dict(core.CONFIG_DEFAULTS), config_path=cfg_path, no_audit=True)
+    check("custom loaders do not touch the user's cache by default",
+          plain._snapshot_cache_path is None, plain._snapshot_cache_path)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def test_error_and_stale():
     print("app: error card and stale-on-failure")
     runner = FakeRunner()
@@ -1010,6 +1134,8 @@ def main():
         asyncio.run(test_recovery_prompts())
         asyncio.run(test_lazy_tabs())
         asyncio.run(test_large_inventory_speed())
+        test_snapshot_cache_roundtrip()
+        asyncio.run(test_cached_snapshot_startup())
         tmp = mkdtemp()
         try:
             asyncio.run(test_import_flows(tmp))
