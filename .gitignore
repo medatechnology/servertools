@@ -10,6 +10,8 @@ venv/
 !.env.example
 .cloudflarekey
 .cloudflarekey.*
+.githubPAT
+.githubPAT.*
 *.pem
 *.key
 *.p12
